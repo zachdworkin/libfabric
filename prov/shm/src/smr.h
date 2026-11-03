@@ -53,6 +53,7 @@ struct smr_ep {
 
 	struct slist		overflow_list;
 	struct dlist_entry	sar_list;
+	struct dlist_entry	nak_list;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -273,6 +274,8 @@ size_t smr_copy_to_sar(struct smr_ep *ep, struct smr_region *smr,
 		       struct smr_pend_entry *pend);
 size_t smr_copy_from_sar(struct smr_ep *ep, struct smr_region *smr,
 		         struct smr_pend_entry *pend);
+int smr_export_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
+		   enum fi_hmem_iface iface, uint64_t device);
 int smr_select_proto(void **desc, size_t iov_count, bool cma_avail,
 		     bool ipc_valid, uint32_t op, uint64_t total_len,
 		     uint64_t op_flags, uint8_t *smr_flags);
@@ -346,5 +349,7 @@ static inline void smr_progress_async_noop(struct smr_ep *ep)
 	// noop
 }
 ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend);
+int smr_reformat_sar(struct smr_ep *ep, struct smr_cmd *cmd,
+		     struct smr_pend_entry *pend);
 
 #endif /* _SMR_H_ */

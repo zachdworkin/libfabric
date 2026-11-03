@@ -82,6 +82,94 @@ void smr_free_sar_bufs(struct smr_ep *ep, struct smr_cmd *cmd,
 	smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status = SMR_SAR_FREE;
 }
 
+static bool smr_resend_sar(struct smr_ep *ep, struct smr_cmd *cmd,
+			   struct smr_pend_entry *pend)
+{
+	if (smr_reformat_sar(ep, cmd, pend))
+		return false;
+
+	cmd->hdr.smr_flags &= ~(SMR_IOV_NAK | SMR_RX_EXPORT_IPC);
+	smr_try_send_cmd(ep, cmd);
+	return true;
+}
+
+static int smr_sar_fallback(struct smr_ep *ep, struct smr_cmd *cmd,
+			    struct smr_pend_entry *pend)
+{
+	if (!smr_resend_sar(ep, cmd, pend))
+		dlist_insert_tail(&pend->entry, &ep->nak_list);
+	return -FI_EAGAIN;
+}
+
+static void smr_progress_nak(struct smr_ep *ep)
+{
+	struct smr_pend_entry *pend;
+	struct dlist_entry *tmp;
+
+	dlist_foreach_container_safe(&ep->nak_list, struct smr_pend_entry,
+				     pend, entry, tmp) {
+		if (smr_resend_sar(ep, pend->cmd, pend))
+			dlist_remove(&pend->entry);
+	}
+}
+
+static int smr_ipc_copy_tx(struct smr_ep *ep, struct smr_cmd *cmd,
+			   struct smr_pend_entry *pend)
+{
+	struct smr_domain *domain;
+	struct ofi_mr_entry *mr_entry;
+	enum fi_hmem_iface iface = cmd->data.ipc_info.iface;
+	uint64_t device = cmd->data.ipc_info.device;
+	ssize_t ret;
+	void *ptr;
+
+	domain = container_of(ep->util_ep.domain, struct smr_domain,
+			      util_domain);
+
+	if (!domain->ipc_cache) {
+		ret = -FI_ENOSYS;
+		goto out;
+	}
+
+	if (iface == FI_HMEM_ZE)
+		ze_set_pid_fd((void **) &cmd->data.ipc_info.ipc_handle,
+			      ep->map->peers[cmd->hdr.tx_id].pid_fd);
+
+	ret = ofi_ipc_cache_search(domain->ipc_cache, cmd->hdr.tx_id,
+				   &cmd->data.ipc_info, &mr_entry);
+	if (ret)
+		goto out;
+
+	ptr = (char *) (uintptr_t) mr_entry->info.mapped_addr +
+	      (uintptr_t) cmd->data.ipc_info.offset;
+
+	if (cmd->hdr.op == ofi_op_read_req) {
+		ret = ofi_copy_to_hmem_iov(iface, device, pend->iov,
+					   pend->iov_count, 0, ptr,
+					   cmd->hdr.size);
+	} else {
+		ret = ofi_copy_from_hmem_iov(ptr, cmd->hdr.size, iface, device,
+					     pend->iov, pend->iov_count, 0);
+	}
+
+	if (ret == cmd->hdr.size)
+		ret = FI_SUCCESS;
+	else if (ret >= 0)
+		ret = -FI_ETRUNC;
+	ofi_mr_cache_delete(domain->ipc_cache, mr_entry);
+out:
+	if (ret) {
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"IPC copy to receiver failed with code %d, "
+			"falling back to SAR\n", (int) -ret);
+		return smr_sar_fallback(ep, cmd, pend);
+	}
+
+	pend->bytes_done = cmd->hdr.size;
+	smr_try_send_cmd(ep, cmd);
+	return -FI_EAGAIN;
+}
+
 static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 				     struct smr_pend_entry *pend)
 {
@@ -106,6 +194,11 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 		}
 		break;
 	case smr_proto_iov:
+		if (cmd->hdr.smr_flags & SMR_IOV_NAK)
+			return smr_sar_fallback(ep, cmd, pend);
+		if ((cmd->hdr.smr_flags & SMR_RX_EXPORT_IPC) &&
+		    pend->bytes_done != cmd->hdr.size)
+			return smr_ipc_copy_tx(ep, cmd, pend);
 		break;
 	case smr_proto_ipc:
 		assert(pend->mr[0]);
@@ -295,6 +388,95 @@ static ssize_t smr_progress_inject(struct smr_ep *ep, struct smr_cmd *cmd,
 	return ret;
 }
 
+static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
+			     struct fi_peer_rx_entry *rx_entry,
+			     struct ofi_mr **mr, struct iovec *iov,
+			     size_t iov_count)
+{
+	pend->type = SMR_RX_ENTRY;
+	if (rx_entry) {
+		pend->comp_ctx = rx_entry->context;
+		pend->comp_flags = smr_rx_cq_flags(rx_entry->flags,
+						   cmd->hdr.smr_flags);
+	} else {
+		pend->comp_ctx = NULL;
+		pend->comp_flags = smr_rx_cq_flags(0, cmd->hdr.smr_flags);
+	}
+
+	pend->cmd = cmd;
+
+	pend->sar_dir = pend->cmd->hdr.op == ofi_op_read_req ?
+			OFI_COPY_IOV_TO_BUF : OFI_COPY_BUF_TO_IOV;
+
+	pend->bytes_done = 0;
+	if (iov) {
+		memcpy(pend->iov, iov, sizeof(*iov) * iov_count);
+		pend->iov_count = iov_count;
+		if (mr)
+			memcpy(pend->mr, mr, sizeof(*mr) * iov_count);
+		else
+			memset(pend->mr, 0, sizeof(*mr) * iov_count);
+	}
+	pend->rx_entry = rx_entry;
+}
+
+static bool smr_rx_all_host(struct ofi_mr **mr, struct iovec *iov,
+			    size_t iov_count, size_t size)
+{
+	size_t i, len = 0;
+
+	if (!mr)
+		return true;
+
+	for (i = 0; i < iov_count && len < size; i++) {
+		if (mr[i] && mr[i]->iface != FI_HMEM_SYSTEM)
+			return false;
+		len += iov[i].iov_len;
+	}
+	return true;
+}
+
+static bool smr_rx_ipc_usable(struct smr_ep *ep, struct smr_cmd *cmd,
+			      struct ofi_mr *mr, size_t iov_count)
+{
+	return iov_count == 1 && ofi_hmem_is_ipc_enabled(mr->iface) &&
+	       (mr->flags & FI_HMEM_DEVICE_ONLY) &&
+	       smr_ipc_valid(ep, smr_peer_region(ep, cmd->hdr.rx_id),
+			     cmd->hdr.rx_id, cmd->hdr.tx_id);
+}
+
+static ssize_t smr_export_rx_ipc(struct smr_ep *ep, struct smr_cmd *cmd,
+				 struct fi_peer_rx_entry *rx_entry,
+				 struct ofi_mr **mr, struct iovec *iov,
+				 size_t iov_count)
+{
+	struct smr_pend_entry *pend;
+	struct iovec dst[SMR_IOV_LIMIT];
+
+	memcpy(dst, iov, sizeof(*iov) * iov_count);
+	(void) ofi_truncate_iov(dst, &iov_count, cmd->hdr.size);
+	if (ofi_total_iov_len(dst, iov_count) < cmd->hdr.size)
+		return -FI_ETRUNC;
+
+	pend = ofi_buf_alloc(ep->pend_pool);
+	if (!pend)
+		return -FI_ENOMEM;
+
+	smr_init_rx_pend(pend, cmd, rx_entry, mr, dst, iov_count);
+	pend->sar_copy_fn = &smr_copy_sar;
+	cmd->hdr.rx_ctx = (uintptr_t) pend;
+
+	if (smr_rx_ipc_usable(ep, cmd, mr[0], iov_count) &&
+	    !smr_export_ipc(cmd, dst[0].iov_base, cmd->hdr.size,
+			    mr[0]->iface, mr[0]->device)) {
+		cmd->hdr.smr_flags |= SMR_RX_EXPORT_IPC;
+		return FI_SUCCESS;
+	}
+
+	cmd->hdr.smr_flags |= SMR_IOV_NAK;
+	return FI_SUCCESS;
+}
+
 static ssize_t smr_progress_iov(struct smr_ep *ep, struct smr_cmd *cmd,
 				struct fi_peer_rx_entry *rx_entry,
 				struct ofi_mr **mr, struct iovec *iov,
@@ -303,6 +485,13 @@ static ssize_t smr_progress_iov(struct smr_ep *ep, struct smr_cmd *cmd,
 	struct smr_region *peer_smr;
 	struct ofi_xpmem_client *xpmem;
 	int ret;
+
+	if (!smr_rx_all_host(mr, iov, iov_count, cmd->hdr.size)) {
+		ret = smr_export_rx_ipc(ep, cmd, rx_entry, mr, iov, iov_count);
+		if (ret)
+			cmd->hdr.smr_flags |= SMR_OP_ERROR;
+		return ret;
+	}
 
 	peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
 
@@ -427,46 +616,44 @@ out:
 	return ret;
 }
 
+static int smr_progress_pending_iov(struct smr_ep *ep, struct smr_cmd *cmd)
+{
+	struct smr_pend_entry *pend;
+	int ret;
+
+	pend = (struct smr_pend_entry *) cmd->hdr.rx_ctx;
+	if (cmd->hdr.smr_flags & SMR_OP_ERROR) {
+		ret = smr_write_err_comp(ep->util_ep.rx_cq, pend->comp_ctx,
+					 pend->comp_flags, cmd->hdr.tag,
+					 -FI_EIO);
+	} else {
+		ret = smr_complete_rx(ep, pend->comp_ctx, cmd->hdr.op,
+				      pend->comp_flags, cmd->hdr.size,
+				      pend->iov[0].iov_base, cmd->hdr.rx_id,
+				      cmd->hdr.tag, cmd->hdr.cq_data);
+	}
+	if (ret) {
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"unable to process rx completion\n");
+	}
+	if (pend->rx_entry)
+		ep->srx->owner_ops->free_entry(pend->rx_entry);
+
+	ofi_buf_free(pend);
+	smr_return_cmd(ep, cmd);
+	return ret;
+}
+
 static int smr_progress_pending(struct smr_ep *ep, struct smr_cmd *cmd)
 {
 	switch (cmd->hdr.proto) {
+	case smr_proto_iov:
+		return smr_progress_pending_iov(ep, cmd);
 	case smr_proto_sar:
 		return smr_progress_pending_sar(ep, cmd);
 	default:
 		return -FI_EINVAL;
 	}
-}
-
-static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
-			     struct fi_peer_rx_entry *rx_entry,
-			     struct ofi_mr **mr, struct iovec *iov,
-			     size_t iov_count)
-{
-	pend->type = SMR_RX_ENTRY;
-	if (rx_entry) {
-		pend->comp_ctx = rx_entry->context;
-		pend->comp_flags = smr_rx_cq_flags(rx_entry->flags,
-						   cmd->hdr.smr_flags);
-	} else {
-		pend->comp_ctx = NULL;
-		pend->comp_flags = smr_rx_cq_flags(0, cmd->hdr.smr_flags);
-	}
-
-	pend->cmd = cmd;
-
-	pend->sar_dir = pend->cmd->hdr.op == ofi_op_read_req ?
-			OFI_COPY_IOV_TO_BUF : OFI_COPY_BUF_TO_IOV;
-
-	pend->bytes_done = 0;
-	if (iov) {
-		memcpy(pend->iov, iov, sizeof(*iov) * iov_count);
-		pend->iov_count = iov_count;
-		if (mr)
-			memcpy(pend->mr, mr, sizeof(*mr) * iov_count);
-		else
-			memset(pend->mr, 0, sizeof(*mr) * iov_count);
-	}
-	pend->rx_entry = rx_entry;
 }
 
 static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
@@ -1662,6 +1849,9 @@ void smr_ep_progress(struct util_ep *util_ep)
 		smr_dsa_progress(ep);
 
 	smr_progress_return(ep);
+
+	if (!dlist_empty(&ep->nak_list))
+		smr_progress_nak(ep);
 
 	if (!slist_empty(&ep->overflow_list))
 		smr_progress_overflow(ep);
