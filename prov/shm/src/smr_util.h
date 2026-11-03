@@ -78,6 +78,7 @@ extern struct smr_env smr_env;
 #define SMR_RETURN_CMD		(1 << 3)
 #define SMR_RX_EXPORT_IPC	(1 << 4)
 #define SMR_IOV_NAK		(1 << 5)
+#define SMR_IPC_SEGS		(1 << 6)
 
 enum {
 	smr_proto_inline,	/* inline payload */
@@ -154,6 +155,20 @@ struct smr_cmd_rma {
 	};
 };
 
+/* A device segment of a receive that the sender copies into through an IPC
+ * handle, with where it starts in the message and how long it is */
+struct smr_ipc_seg {
+	struct ipc_info		ipc_info;
+	uint64_t		offset;
+	uint64_t		len;
+};
+
+/* Kept in an inject buffer of the receiver when there are several */
+struct smr_ipc_segs {
+	uint64_t		count;
+	struct smr_ipc_seg	seg[SMR_IOV_LIMIT];
+};
+
 struct smr_cmd_data {
 	union {
 		uint8_t			msg[SMR_MSG_DATA_LEN];
@@ -166,6 +181,7 @@ struct smr_cmd_data {
 			int16_t		sar[SMR_BUF_BATCH_MAX];
 		};
 		struct ipc_info		ipc_info;
+		struct smr_ipc_seg	ipc_seg;
 	};
 };
 
@@ -189,6 +205,11 @@ static_assert(sizeof(struct smr_cmd) == SMR_CMD_SIZE,
 #define SMR_COMP_INJECT_SIZE	(SMR_INJECT_SIZE / 2)
 #define SMR_MAX_GDRCOPY_SIZE    3072
 #define SMR_SAR_SIZE		32768
+
+#ifdef static_assert
+static_assert(sizeof(struct smr_ipc_segs) <= SMR_INJECT_SIZE,
+	      "IPC segments do not fit in an inject buffer");
+#endif
 
 #define SMR_DIR		"/dev/shm/"
 #define SMR_NAME_MAX	256

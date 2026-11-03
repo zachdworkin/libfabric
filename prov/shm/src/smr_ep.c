@@ -272,31 +272,30 @@ static void smr_format_iov(struct smr_cmd *cmd, struct smr_pend_entry *pend)
 	memcpy(cmd->data.iov, pend->iov, sizeof(*pend->iov) * pend->iov_count);
 }
 
-int smr_export_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
+int smr_export_ipc(struct ipc_info *info, void *ptr, size_t len,
 		   enum fi_hmem_iface iface, uint64_t device)
 {
 	int ret;
 	void *base;
 	size_t base_length;
 
-	cmd->data.ipc_info.iface = iface;
-	cmd->data.ipc_info.device = device;
+	info->iface = iface;
+	info->device = device;
 
-	ret = ofi_hmem_get_base_addr(cmd->data.ipc_info.iface, ptr,
-				     len, &base, &base_length);
+	ret = ofi_hmem_get_base_addr(info->iface, ptr, len, &base,
+				     &base_length);
 	if (ret)
 		return ret;
 
-	cmd->data.ipc_info.base_length = (uint64_t)base_length;
+	info->base_length = (uint64_t)base_length;
 
-	ret = ofi_hmem_get_handle(cmd->data.ipc_info.iface, base,
-				  cmd->data.ipc_info.base_length,
-				  (void **)&cmd->data.ipc_info.ipc_handle);
+	ret = ofi_hmem_get_handle(info->iface, base, info->base_length,
+				  (void **)&info->ipc_handle);
 	if (ret)
 		return ret;
 
-	cmd->data.ipc_info.base_addr = (uintptr_t) base;
-	cmd->data.ipc_info.offset = (uintptr_t) ptr - (uintptr_t) base;
+	info->base_addr = (uintptr_t) base;
+	info->offset = (uintptr_t) ptr - (uintptr_t) base;
 
 	return FI_SUCCESS;
 }
@@ -308,7 +307,8 @@ static int smr_format_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
 	cmd->hdr.proto = smr_proto_ipc;
 	cmd->hdr.size = len;
 
-	return smr_export_ipc(cmd, ptr, len, iface, device);
+	return smr_export_ipc(&cmd->data.ipc_info, ptr, len, iface,
+			      device);
 }
 
 ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
