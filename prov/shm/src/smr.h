@@ -50,10 +50,13 @@ struct smr_ep {
 	struct ofi_bufpool	*cmd_ctx_pool;
 	struct ofi_bufpool	*unexp_buf_pool;
 	struct ofi_bufpool	*pend_pool;
+	struct ofi_bufpool	*defer_pool;
 
 	struct slist		overflow_list;
 	struct dlist_entry	sar_list;
 	struct dlist_entry	nak_list;
+	struct dlist_entry	gate_list;
+	struct dlist_entry	deferred_list;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -179,6 +182,8 @@ enum {
 
 struct smr_pend_entry {
 	struct dlist_entry		entry;
+	struct dlist_entry		gate_entry;
+	int16_t				gate_peer;
 	struct fi_peer_rx_entry		*rx_entry;
 	struct ofi_mr_entry		*ipc_entry;
 	ofi_hmem_async_event_t		async_event;
@@ -212,6 +217,14 @@ struct smr_cmd_ctx {
 	struct smr_cmd		cmd_cpy;
 	char			msg[SMR_MSG_DATA_LEN];
 	struct slist		buf_list;
+};
+
+struct smr_deferred {
+	struct dlist_entry	entry;
+	struct fi_peer_rx_entry	*rx_entry;
+	struct smr_cmd		*cmd;
+	int16_t			peer;
+	struct smr_cmd		cmd_cpy;
 };
 
 struct smr_domain {
