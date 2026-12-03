@@ -1094,6 +1094,9 @@ int smr_endpoint(struct fid_domain *domain, struct fi_info *info,
 	dlist_init(&ep->nak_list);
 	dlist_init(&ep->gate_list);
 	dlist_init(&ep->deferred_list);
+	ep->peer_deferral_limit = smr_env.peer_deferral_limit ?
+				  smr_env.peer_deferral_limit :
+				  info->rx_attr->size;
 	dlist_init(&ep->unexp_cmd_list);
 	dlist_init(&ep->async_cpy_list);
 	slist_init(&ep->overflow_list);

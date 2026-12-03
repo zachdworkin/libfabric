@@ -485,6 +485,25 @@ static bool smr_peer_blocked(struct smr_ep *ep, int16_t peer)
 	return false;
 }
 
+static void smr_peer_deferred_add(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_peer_data *data = &smr_peer_data(ep->region)[peer];
+
+	data->deferred_cnt++;
+	if (data->deferred_cnt >= ep->peer_deferral_limit)
+		data->deferred_full = 1;
+}
+
+static void smr_peer_deferred_remove(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_peer_data *data = &smr_peer_data(ep->region)[peer];
+
+	if (data->deferred_cnt)
+		data->deferred_cnt--;
+	if (data->deferred_cnt < ep->peer_deferral_limit)
+		data->deferred_full = 0;
+}
+
 static void smr_gate_peer(struct smr_ep *ep, struct smr_pend_entry *pend)
 {
 	pend->gate_peer = pend->cmd->hdr.rx_id;
@@ -1423,6 +1442,7 @@ static int smr_defer_start(struct smr_ep *ep,
 	deferred->cmd = NULL;
 	deferred->peer = cmd_ctx->cmd->hdr.rx_id;
 	dlist_insert_tail(&deferred->entry, &ep->deferred_list);
+	smr_peer_deferred_add(ep, deferred->peer);
 	return FI_SUCCESS;
 }
 
@@ -2015,6 +2035,7 @@ static int smr_defer_cmd(struct smr_ep *ep, struct smr_cmd *ce,
 		deferred->cmd = cmd;
 	}
 	dlist_insert_tail(&deferred->entry, &ep->deferred_list);
+	smr_peer_deferred_add(ep, deferred->peer);
 	return FI_SUCCESS;
 }
 
@@ -2030,6 +2051,7 @@ static void smr_replay_deferred(struct smr_ep *ep)
 			continue;
 
 		dlist_remove(&deferred->entry);
+		smr_peer_deferred_remove(ep, deferred->peer);
 		if (deferred->rx_entry)
 			ret = smr_unexp_run(deferred->rx_entry);
 		else

@@ -50,6 +50,7 @@ struct smr_env {
 	size_t	max_gdrcopy_size;
 	int	use_xpmem;
 	size_t	buffer_threshold;
+	size_t	peer_deferral_limit;
 };
 
 extern struct smr_env smr_env;
@@ -228,6 +229,8 @@ struct smr_peer_data {
 	uint16_t		ipc_valid;
 	uintptr_t		local_region;
 	struct ofi_xpmem_client xpmem;
+	uint32_t		deferred_cnt;
+	uint8_t			deferred_full;
 } __attribute__ ((aligned(64)));
 
 extern struct dlist_entry ep_name_list;

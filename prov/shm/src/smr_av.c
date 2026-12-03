@@ -220,6 +220,8 @@ static void smr_unmap_from_endpoint(struct smr_ep *ep, int64_t id)
 	}
 
 	local_peers = smr_peer_data(ep->region);
+	local_peers[id].deferred_cnt = 0;
+	local_peers[id].deferred_full = 0;
 	if (local_peers[id].xpmem.avail) {
 		ofi_xpmem_release(&local_peers[id].xpmem);
 		local_peers[id].xpmem.avail = false;

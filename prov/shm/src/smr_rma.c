@@ -148,7 +148,8 @@ static ssize_t smr_generic_rma(
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status)
+	if (smr_peer_data(ep->region)[tx_id].sar_status ||
+	    smr_peer_deferral_full(peer_smr, rx_id))
 		goto unlock;
 
 	total_len = ofi_total_iov_len(iov, iov_count);
@@ -345,7 +346,8 @@ static ssize_t smr_generic_rma_inject(
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status)
+	if (smr_peer_data(ep->region)[tx_id].sar_status ||
+	    smr_peer_deferral_full(peer_smr, rx_id))
 		goto unlock;
 
 	iov.iov_base = (void *) buf;

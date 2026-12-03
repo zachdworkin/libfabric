@@ -424,7 +424,8 @@ static ssize_t smr_generic_atomic(
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status) {
+	if (smr_peer_data(ep->region)[tx_id].sar_status ||
+	    smr_peer_deferral_full(peer_smr, rx_id)) {
 		ret = -FI_EAGAIN;
 		goto unlock;
 	}
@@ -630,7 +631,8 @@ static ssize_t smr_atomic_inject(
 	peer_smr = smr_peer_region(ep, id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[id].sar_status) {
+	if (smr_peer_data(ep->region)[id].sar_status ||
+	    smr_peer_deferral_full(peer_smr, peer_id)) {
 		ret = -FI_EAGAIN;
 		goto unlock;
 	}

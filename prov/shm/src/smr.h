@@ -57,6 +57,7 @@ struct smr_ep {
 	struct dlist_entry	nak_list;
 	struct dlist_entry	gate_list;
 	struct dlist_entry	deferred_list;
+	size_t			peer_deferral_limit;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -119,6 +120,12 @@ static inline uintptr_t smr_peer_to_owner(struct smr_ep *ep,
 	uint64_t offset = local_ptr - (uintptr_t) peer_smr;
 
 	return (uintptr_t) peer_smr->base_addr + offset;
+}
+
+static inline bool smr_peer_deferral_full(struct smr_region *peer_smr,
+					  int64_t rx_id)
+{
+	return smr_peer_data(peer_smr)[rx_id].deferred_full;
 }
 
 static inline void smr_return_cmd(struct smr_ep *ep, struct smr_cmd *cmd)

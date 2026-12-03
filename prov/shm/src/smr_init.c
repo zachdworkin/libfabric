@@ -43,6 +43,7 @@ struct smr_env smr_env = {
 	.max_gdrcopy_size = SMR_MAX_GDRCOPY_SIZE,
 	.use_xpmem = false,
 	.buffer_threshold = 1,
+	.peer_deferral_limit = 0,
 };
 
 static void smr_init_env(void)
@@ -55,6 +56,8 @@ static void smr_init_env(void)
 	fi_param_get_bool(&smr_prov, "use_xpmem", &smr_env.use_xpmem);
 	fi_param_get_size_t(&smr_prov, "buffer_threshold",
 			    &smr_env.buffer_threshold);
+	fi_param_get_size_t(&smr_prov, "peer_deferral_limit",
+			    &smr_env.peer_deferral_limit);
 }
 
 static void smr_resolve_addr(const char *node, const char *service,
@@ -231,6 +234,10 @@ SHM_INI
 	fi_param_define(&smr_prov, "buffer_threshold", FI_PARAM_SIZE_T,
 			"When to start requesting forced unexpected messaging "
 			"buffering. (default: 1)");
+	fi_param_define(&smr_prov, "peer_deferral_limit", FI_PARAM_SIZE_T,
+			"Number of commands from one peer that are deferred "
+			"behind a pending receive before the peer is asked to "
+			"retry. (default: the rx size)");
 
 	smr_init_env();
 	smr_init_max_peers();
