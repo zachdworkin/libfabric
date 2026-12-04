@@ -114,8 +114,8 @@ static inline bool smr_do_fast_rma(struct smr_ep *ep, uint64_t op_flags,
 	domain = container_of(ep->util_ep.domain, struct smr_domain,
 			      util_domain);
 
-	return domain->fast_rma && !(op_flags &
-		    (FI_REMOTE_CQ_DATA | FI_DELIVERY_COMPLETE)) &&
+	return domain->fast_rma && !(ep->util_ep.caps & FI_HMEM) &&
+		     !(op_flags & (FI_REMOTE_CQ_DATA | FI_DELIVERY_COMPLETE)) &&
 		     rma_count == 1 && smr_vma_enabled(ep, peer_smr);
 
 }

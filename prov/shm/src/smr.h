@@ -54,6 +54,7 @@ struct smr_ep {
 
 	struct slist		overflow_list;
 	struct dlist_entry	sar_list;
+	struct dlist_entry	nak_list;
 	struct dlist_entry	gate_list;
 	struct dlist_entry	deferred_list;
 	size_t			peer_deferral_limit;
@@ -192,6 +193,7 @@ struct smr_pend_entry {
 	int16_t				gate_peer;
 	struct fi_peer_rx_entry		*rx_entry;
 	struct ofi_mr_entry		*ipc_entry;
+	struct smr_inject_buf		*ipc_buf;
 	ofi_hmem_async_event_t		async_event;
 	uint8_t				type;
 	struct smr_cmd			*cmd;
@@ -293,6 +295,8 @@ size_t smr_copy_to_sar(struct smr_ep *ep, struct smr_region *smr,
 		       struct smr_pend_entry *pend);
 size_t smr_copy_from_sar(struct smr_ep *ep, struct smr_region *smr,
 		         struct smr_pend_entry *pend);
+int smr_export_ipc(struct ipc_info *info, void *ptr, size_t len,
+		   enum fi_hmem_iface iface, uint64_t device);
 int smr_select_proto(void **desc, size_t iov_count, bool cma_avail,
 		     bool ipc_valid, uint32_t op, uint64_t total_len,
 		     uint64_t op_flags, uint8_t *smr_flags);
@@ -366,5 +370,7 @@ static inline void smr_progress_async_noop(struct smr_ep *ep)
 	// noop
 }
 ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend);
+int smr_reformat_sar(struct smr_ep *ep, struct smr_cmd *cmd,
+		     struct smr_pend_entry *pend);
 
 #endif /* _SMR_H_ */
