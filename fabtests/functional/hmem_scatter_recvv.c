@@ -557,6 +557,90 @@ static int exchange_run_info(uint64_t *ncases)
 	return 0;
 }
 
+/* Pipeline a host->device send (smr_proto_iov) immediately followed by a
+ * 2-IOV device->host send (smr_proto_sar) without polling between them.
+ * Server registers its device buffer without FI_HMEM_DEVICE_ONLY (matching
+ * managed/shared GPU memory) so smr_rx_ipc_usable() returns false and sends
+ * SMR_IOV_NAK on CUDA, ROCr, and Level Zero without any env vars.
+ */
+static int run_pipeline(void)
+{
+	size_t len = 8192;
+	uint64_t access = opts.dst_addr ? FI_SEND : FI_RECV;
+	uint64_t done = 0;
+	struct fi_context2 ctx1 = { 0 }, ctx2 = { 0 };
+	struct fid_mr *hmr = NULL, *dmr = NULL;
+	void *hdesc = NULL, *ddesc = NULL;
+	void *host = NULL, *dev = NULL;
+	ssize_t ret;
+
+	printf("H->D0 + D0->H (pipelined) -> ");
+	fflush(stdout);
+
+	host = calloc(1, len);
+	if (!host)
+		return -FI_ENOMEM;
+
+	ret = ft_hmem_alloc(opts.iface, opts.device, &dev, len);
+	if (ret)
+		goto out;
+
+	ret = ft_reg_mr(fi, host, len, access, FT_MR_KEY, FI_HMEM_SYSTEM, 0,
+			&hmr, &hdesc);
+	if (ret)
+		goto out;
+
+	if (!opts.dst_addr) {
+		struct iovec diov = { .iov_base = dev, .iov_len = len };
+		struct fi_mr_attr attr = { 0 };
+
+		ft_fill_mr_attr(&diov, NULL, 1, FI_RECV, FT_MR_KEY + 1,
+				opts.iface, opts.device, &attr, 0);
+		ret = fi_mr_regattr(domain, &attr, 0, &dmr);
+		if (ret)
+			goto out;
+		ddesc = fi_mr_desc(dmr);
+
+		ret = fi_recv(ep, dev, len, ddesc, FI_ADDR_UNSPEC, &ctx1);
+		if (!ret)
+			ret = fi_recv(ep, host, len, hdesc, FI_ADDR_UNSPEC,
+				      &ctx2);
+		if (!ret)
+			ret = ft_get_cq_comp(rxcq, &done, 2, timeout);
+	} else {
+		struct iovec iov[2] = {
+			{ dev, len / 2 },
+			{ (char *) dev + len / 2, len / 2 },
+		};
+		void *desc[2];
+
+		ret = ft_reg_mr(fi, dev, len, access, FT_MR_KEY + 1,
+				opts.iface, opts.device, &dmr, &ddesc);
+		if (ret)
+			goto out;
+		desc[0] = ddesc;
+		desc[1] = ddesc;
+
+		ret = fi_send(ep, host, len, hdesc, remote_fi_addr, &ctx1);
+		while (!ret &&
+		       (ret = fi_sendv(ep, iov, desc, 2, remote_fi_addr,
+				       &ctx2)) == -FI_EAGAIN) {
+			ret = ft_get_cq_comp(txcq, &done, done + 1, timeout);
+		}
+		if (!ret)
+			ret = ft_get_cq_comp(txcq, &done, 2, timeout);
+	}
+
+out:
+	FT_CLOSE_FID(dmr);
+	FT_CLOSE_FID(hmr);
+	if (dev)
+		(void) ft_hmem_free(opts.iface, dev);
+	free(host);
+	show_result((int) ret);
+	return (int) ret;
+}
+
 static int run(void)
 {
 	const struct test_case *tc;
@@ -582,6 +666,12 @@ static int run(void)
 
 	if (ret)
 		return ret;
+
+	if (server_device && client_device && !opts.scatter_layout) {
+		ret = run_pipeline();
+		if (ret)
+			return ret;
+	}
 
 	return ft_sync();
 }
