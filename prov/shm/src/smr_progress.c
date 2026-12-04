@@ -458,6 +458,7 @@ static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 			OFI_COPY_IOV_TO_BUF : OFI_COPY_BUF_TO_IOV;
 
 	pend->bytes_done = 0;
+	dlist_init(&pend->gate_entry);
 	if (iov) {
 		memcpy(pend->iov, iov, sizeof(*iov) * iov_count);
 		pend->iov_count = iov_count;
@@ -467,6 +468,64 @@ static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 			memset(pend->mr, 0, sizeof(*mr) * iov_count);
 	}
 	pend->rx_entry = rx_entry;
+}
+
+static bool smr_peer_gated(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_pend_entry *pend;
+
+	dlist_foreach_container(&ep->gate_list, struct smr_pend_entry, pend,
+				gate_entry) {
+		if (pend->gate_peer == peer)
+			return true;
+	}
+	return false;
+}
+
+static bool smr_peer_blocked(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_deferred *deferred;
+
+	if (smr_peer_gated(ep, peer))
+		return true;
+
+	dlist_foreach_container(&ep->deferred_list, struct smr_deferred,
+				deferred, entry) {
+		if (deferred->peer == peer)
+			return true;
+	}
+	return false;
+}
+
+static void smr_peer_deferred_add(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_peer_data *data = &smr_peer_data(ep->region)[peer];
+
+	data->deferred_cnt++;
+	if (data->deferred_cnt >= ep->peer_deferral_limit)
+		data->deferred_full = 1;
+}
+
+static void smr_peer_deferred_remove(struct smr_ep *ep, int16_t peer)
+{
+	struct smr_peer_data *data = &smr_peer_data(ep->region)[peer];
+
+	if (data->deferred_cnt)
+		data->deferred_cnt--;
+	if (data->deferred_cnt < ep->peer_deferral_limit)
+		data->deferred_full = 0;
+}
+
+static void smr_gate_peer(struct smr_ep *ep, struct smr_pend_entry *pend)
+{
+	pend->gate_peer = pend->cmd->hdr.rx_id;
+	dlist_insert_tail(&pend->gate_entry, &ep->gate_list);
+}
+
+static void smr_ungate_peer(struct smr_pend_entry *pend)
+{
+	if (!dlist_empty(&pend->gate_entry))
+		dlist_remove_init(&pend->gate_entry);
 }
 
 static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
@@ -539,6 +598,7 @@ static int smr_ipc_async_copy(struct smr_ep *ep, struct smr_cmd *cmd,
 	if (ret < 0)
 		goto fail;
 
+	smr_gate_peer(ep, ipc_entry);
 	dlist_insert_tail(&ipc_entry->entry, &ep->async_cpy_list);
 	return FI_SUCCESS;
 
@@ -937,12 +997,29 @@ static int smr_copy_saved(struct smr_cmd_ctx *cmd_ctx,
 	return FI_SUCCESS;
 }
 
-int smr_unexp_start(struct fi_peer_rx_entry *rx_entry)
+static int smr_defer_start(struct smr_ep *ep,
+			   struct fi_peer_rx_entry *rx_entry)
 {
 	struct smr_cmd_ctx *cmd_ctx = rx_entry->peer_context;
-	int ret = FI_SUCCESS;
+	struct smr_deferred *deferred;
 
-	dlist_remove(&cmd_ctx->entry);
+	deferred = ofi_buf_alloc(ep->defer_pool);
+	if (!deferred)
+		return -FI_ENOMEM;
+
+	deferred->rx_entry = rx_entry;
+	deferred->cmd = NULL;
+	deferred->peer = cmd_ctx->cmd->hdr.rx_id;
+	dlist_insert_tail(&deferred->entry, &ep->deferred_list);
+	smr_peer_deferred_add(ep, deferred->peer);
+	return FI_SUCCESS;
+}
+
+static int smr_unexp_run(struct fi_peer_rx_entry *rx_entry)
+{
+	struct smr_cmd_ctx *cmd_ctx = rx_entry->peer_context;
+	int ret;
+
 	if (cmd_ctx->cmd->hdr.smr_flags & SMR_BUFFER_RECV)
 		ret = smr_copy_saved(cmd_ctx, rx_entry);
 	else
@@ -952,6 +1029,18 @@ int smr_unexp_start(struct fi_peer_rx_entry *rx_entry)
 	rx_entry->peer_context = NULL;
 
 	return ret;
+}
+
+int smr_unexp_start(struct fi_peer_rx_entry *rx_entry)
+{
+	struct smr_cmd_ctx *cmd_ctx = rx_entry->peer_context;
+
+	dlist_remove(&cmd_ctx->entry);
+	if (smr_peer_blocked(cmd_ctx->ep, cmd_ctx->cmd->hdr.rx_id) &&
+	    !smr_defer_start(cmd_ctx->ep, rx_entry))
+		return FI_SUCCESS;
+
+	return smr_unexp_run(rx_entry);
 }
 
 static void smr_progress_connreq(struct smr_ep *ep, struct smr_cmd *cmd)
@@ -1464,6 +1553,86 @@ out:
 	return err;
 }
 
+static int smr_dispatch_cmd(struct smr_ep *ep, struct smr_cmd *cmd)
+{
+	int ret = 0;
+
+	switch (cmd->hdr.op) {
+	case ofi_op_msg:
+	case ofi_op_tagged:
+		ret = smr_progress_cmd_msg(ep, cmd);
+		break;
+	case ofi_op_write:
+	case ofi_op_read_req:
+		ret = smr_progress_cmd_rma(ep, cmd);
+		break;
+	case ofi_op_write_async:
+	case ofi_op_read_async:
+		ofi_ep_peer_rx_cntr_inc(&ep->util_ep, cmd->hdr.op);
+		break;
+	case ofi_op_atomic:
+	case ofi_op_atomic_fetch:
+	case ofi_op_atomic_compare:
+		ret = smr_progress_cmd_atomic(ep, cmd);
+		break;
+	case SMR_OP_MAX + ofi_ctrl_connreq:
+		smr_progress_connreq(ep, cmd);
+		break;
+	default:
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"unidentified operation type\n");
+		ret = -FI_EINVAL;
+	}
+	return ret;
+}
+
+static int smr_defer_cmd(struct smr_ep *ep, struct smr_cmd *ce,
+			 struct smr_cmd *cmd)
+{
+	struct smr_deferred *deferred;
+
+	deferred = ofi_buf_alloc(ep->defer_pool);
+	if (!deferred)
+		return -FI_ENOMEM;
+
+	deferred->rx_entry = NULL;
+	deferred->peer = cmd->hdr.rx_id;
+	if (ce == cmd) {
+		memcpy(&deferred->cmd_cpy, ce, sizeof(*ce));
+		deferred->cmd = &deferred->cmd_cpy;
+	} else {
+		deferred->cmd = cmd;
+	}
+	dlist_insert_tail(&deferred->entry, &ep->deferred_list);
+	smr_peer_deferred_add(ep, deferred->peer);
+	return FI_SUCCESS;
+}
+
+static void smr_replay_deferred(struct smr_ep *ep)
+{
+	struct smr_deferred *deferred;
+	struct dlist_entry *tmp;
+	int ret;
+
+	dlist_foreach_container_safe(&ep->deferred_list, struct smr_deferred,
+				     deferred, entry, tmp) {
+		if (smr_peer_gated(ep, deferred->peer))
+			continue;
+
+		dlist_remove(&deferred->entry);
+		smr_peer_deferred_remove(ep, deferred->peer);
+		if (deferred->rx_entry)
+			ret = smr_unexp_run(deferred->rx_entry);
+		else
+			ret = smr_dispatch_cmd(ep, deferred->cmd);
+		if (ret && ret != -FI_EAGAIN) {
+			FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+				"error processing deferred command\n");
+		}
+		ofi_buf_free(deferred);
+	}
+}
+
 static void smr_progress_cmd(struct smr_ep *ep)
 {
 	struct smr_cmd *ce, *cmd;
@@ -1471,37 +1640,22 @@ static void smr_progress_cmd(struct smr_ep *ep)
 	int64_t pos;
 
 	while (1) {
+		if (!dlist_empty(&ep->deferred_list))
+			smr_replay_deferred(ep);
+
 		ret = smr_cmd_queue_head(smr_cmd_queue(ep->region), &ce, &pos);
 		if (ret == -FI_ENOENT)
 			break;
 
 		cmd = (ce->hdr.smr_flags & SMR_RETURN_CMD) ?
 		      (struct smr_cmd *) ce->hdr.entry : ce;
-		switch (cmd->hdr.op) {
-		case ofi_op_msg:
-		case ofi_op_tagged:
-			ret = smr_progress_cmd_msg(ep, cmd);
-			break;
-		case ofi_op_write:
-		case ofi_op_read_req:
-			ret = smr_progress_cmd_rma(ep, cmd);
-			break;
-		case ofi_op_write_async:
-		case ofi_op_read_async:
-			ofi_ep_peer_rx_cntr_inc(&ep->util_ep, cmd->hdr.op);
-			break;
-		case ofi_op_atomic:
-		case ofi_op_atomic_fetch:
-		case ofi_op_atomic_compare:
-			ret = smr_progress_cmd_atomic(ep, cmd);
-			break;
-		case SMR_OP_MAX + ofi_ctrl_connreq:
-			smr_progress_connreq(ep, cmd);
-			break;
-		default:
-			FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
-				"unidentified operation type\n");
-			ret = -FI_EINVAL;
+		if (cmd->hdr.op < SMR_OP_MAX && !cmd->hdr.rx_ctx &&
+		    smr_peer_blocked(ep, cmd->hdr.rx_id)) {
+			ret = smr_defer_cmd(ep, ce, cmd);
+			if (ret)
+				break;
+		} else {
+			ret = smr_dispatch_cmd(ep, cmd);
 		}
 		smr_cmd_queue_release(smr_cmd_queue(ep->region), ce, pos);
 		if (ret) {
@@ -1563,6 +1717,7 @@ static void smr_progress_async_ipc(struct smr_ep *ep,
 	if (ipc_entry->rx_entry)
 		ep->srx->owner_ops->free_entry(ipc_entry->rx_entry);
 
+	smr_ungate_peer(ipc_entry);
 	smr_return_cmd(ep, ipc_entry->cmd);
 	dlist_remove(&ipc_entry->entry);
 	ofi_buf_free(ipc_entry);

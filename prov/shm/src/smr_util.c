@@ -307,6 +307,8 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 		smr_peer_data(*smr)[i].sar_status = SMR_SAR_FREE;
 		smr_peer_data(*smr)[i].name_sent = 0;
 		smr_peer_data(*smr)[i].xpmem.avail = false;
+		smr_peer_data(*smr)[i].deferred_cnt = 0;
+		smr_peer_data(*smr)[i].deferred_full = 0;
 	}
 
 	ofi_spin_init(&(*smr)->fs_lock);
