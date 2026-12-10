@@ -229,6 +229,7 @@ void smr_format_tx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 			uint64_t op_flags)
 {
 	pend->type = SMR_TX_ENTRY;
+	pend->dsa_busy = false;
 	pend->cmd = cmd;
 	pend->comp_ctx = context;
 	pend->comp_flags = op_flags;
@@ -621,10 +622,10 @@ static int smr_ep_close(struct fid *fid)
 		smr_dsa_context_cleanup(ep);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	while (!dlist_empty(&ep->sar_list)) {
-		dlist_pop_front(&ep->sar_list, struct smr_pend_entry, pend,
-				entry);
-		if (pend->rx_entry)
+	while (!dlist_empty(&ep->ifm_list)) {
+		dlist_pop_front(&ep->ifm_list, struct smr_pend_entry, pend,
+				ifm_entry);
+		if (pend->rx_entry && !pend->rx_entry->peer_context)
 			ep->srx->owner_ops->free_entry(pend->rx_entry);
 		ofi_buf_free(pend);
 	}
@@ -657,6 +658,7 @@ static int smr_ep_close(struct fid *fid)
 	if (ep->pend_pool)
 		ofi_bufpool_destroy(ep->pend_pool);
 
+	free(ep->peer_state);
 	free((void *)ep->name);
 	free(ep);
 	return 0;
@@ -1029,11 +1031,17 @@ int smr_endpoint(struct fid_domain *domain, struct fi_info *info,
 	 * updated to the SRX context lock at FI_ENABLE once ep->srx is set. */
 	ep->srx_lock = &ep->util_ep.lock;
 
+	ep->peer_state = calloc(smr_max_peers, sizeof(*ep->peer_state));
+	if (!ep->peer_state) {
+		ret = -FI_ENOMEM;
+		goto ep;
+	}
+
 	ret = smr_create_pools(ep, info);
 	if (ret)
 		goto ep;
 
-	dlist_init(&ep->sar_list);
+	dlist_init(&ep->ifm_list);
 	dlist_init(&ep->unexp_cmd_list);
 	dlist_init(&ep->async_cpy_list);
 	slist_init(&ep->overflow_list);
@@ -1052,6 +1060,7 @@ int smr_endpoint(struct fid_domain *domain, struct fi_info *info,
 	ep->p2p_type = FI_SHM_P2P_CMA;
 	return 0;
 ep:
+	free(ep->peer_state);
 	ofi_endpoint_close(&ep->util_ep);
 name:
 	free((void *)ep->name);

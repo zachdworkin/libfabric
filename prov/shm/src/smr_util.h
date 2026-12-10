@@ -51,6 +51,7 @@ struct smr_env {
 	size_t	max_gdrcopy_size;
 	int	use_xpmem;
 	size_t	buffer_threshold;
+	size_t	ifm_scan_interval;
 };
 
 extern struct smr_env smr_env;
@@ -402,6 +403,33 @@ static inline int smr_get_ifbs(struct smr_region *smr, int16_t owner,
 	ofi_spin_lock(&smr->ifb_lock);
 	count = smr_ifb_slotmap_reserve(&smr_ifb_pool(smr)->map, owner,
 					want, index);
+	ofi_spin_unlock(&smr->ifb_lock);
+	return count;
+}
+
+enum {
+	SMR_PEER_UNKNOWN = 0,
+	SMR_PEER_ALIVE,
+	SMR_PEER_DEAD,
+};
+
+static inline int smr_reclaim_ifbs(struct smr_region *smr,
+				   const uint8_t *peer_state)
+{
+	struct smr_ifb_slotmap *map = &smr_ifb_pool(smr)->map;
+	int16_t owner;
+	int i, count = 0;
+
+	ofi_spin_lock(&smr->ifb_lock);
+	for (i = 0; i < SMR_IFB_POOL_SIZE; i++) {
+		owner = smr_ifb_slotmap_owner(map, i);
+		if (owner == OFI_SLOT_NO_OWNER ||
+		    peer_state[owner] != SMR_PEER_DEAD)
+			continue;
+
+		smr_ifb_slotmap_release(map, i);
+		count++;
+	}
 	ofi_spin_unlock(&smr->ifb_lock);
 	return count;
 }

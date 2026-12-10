@@ -590,6 +590,7 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 	assert(dsa_bytes_pending > 0);
 
 	cmd_ctx->bytes_in_progress = dsa_bytes_pending;
+	pend->dsa_busy = true;
 	dsa_ctx->copy_type_stats[pend->sar_dir]++;
 
 	/* FI_EBUSY indicates command was issued successfully but contents are
@@ -668,6 +669,7 @@ static void dsa_complete_rx_work(struct smr_ep *ep, struct smr_pend_entry *pend)
 				"unable to process rx completion\n");
 		}
 		pend->cmd->hdr.rx_ctx = 0;
+		smr_ifm_unlink(pend);
 		if (pend->rx_entry)
 			ep->srx->owner_ops->free_entry(pend->rx_entry);
 	}
@@ -678,6 +680,7 @@ static void dsa_process_complete_work(struct smr_ep *ep,
 				      struct dsa_cmd_context *cmd_ctx)
 {
 	cmd_ctx->pend->bytes_done += cmd_ctx->bytes_in_progress;
+	cmd_ctx->pend->dsa_busy = false;
 
 	if (cmd_ctx->pend->type == SMR_RX_ENTRY)
 		dsa_complete_rx_work(ep, cmd_ctx->pend);

@@ -52,7 +52,9 @@ struct smr_ep {
 	struct ofi_bufpool	*pend_pool;
 
 	struct slist		overflow_list;
-	struct dlist_entry	sar_list;
+	struct dlist_entry	ifm_list;
+	unsigned int		ifm_scan;
+	uint8_t			*peer_state;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -178,10 +180,13 @@ enum {
 
 struct smr_pend_entry {
 	struct dlist_entry		entry;
+	struct dlist_entry		ifm_entry;
+	int16_t				ifm_peer;
 	struct fi_peer_rx_entry		*rx_entry;
 	struct ofi_mr_entry		*ipc_entry;
 	ofi_hmem_async_event_t		async_event;
 	uint8_t				type;
+	bool				dsa_busy;
 	struct smr_cmd			*cmd;
 	struct iovec			iov[SMR_IOV_LIMIT];
 	size_t				iov_count;
@@ -337,6 +342,16 @@ void smr_free_ifbs(struct smr_ep *ep, struct smr_cmd *cmd,
 		       struct smr_pend_entry *pending);
 
 void smr_try_send_cmd(struct smr_ep *ep, struct smr_cmd *cmd);
+
+static inline void smr_ifm_link(struct smr_ep *ep, struct smr_pend_entry *pend)
+{
+	dlist_insert_tail(&pend->ifm_entry, &ep->ifm_list);
+}
+
+static inline void smr_ifm_unlink(struct smr_pend_entry *pend)
+{
+	dlist_remove_init(&pend->ifm_entry);
+}
 
 int smr_unexp_start(struct fi_peer_rx_entry *rx_entry);
 

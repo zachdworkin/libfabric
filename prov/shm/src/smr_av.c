@@ -168,6 +168,7 @@ int smr_map_to_region(struct smr_map *map, int64_t id)
 
 	peer = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	peer_buf->region = peer;
+	peer_buf->pid_fd = -1;
 
 	assert((uintptr_t) peer % SMR_PREFETCH_SZ == 0);
 
@@ -182,8 +183,6 @@ int smr_map_to_region(struct smr_map *map, int64_t id)
 				FI_WARN(&smr_prov, FI_LOG_AV,
 					"unable to open pidfd\n");
 			}
-		} else {
-			peer_buf->pid_fd = -1;
 		}
 	}
 

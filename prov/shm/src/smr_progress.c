@@ -30,6 +30,9 @@
  * SOFTWARE.
  */
 
+#include <poll.h>
+#include <sys/stat.h>
+
 #include "smr.h"
 #include "smr_dsa.h"
 #include "ofi_atomic.h"
@@ -417,6 +420,7 @@ static int smr_progress_pending_sar(struct smr_ep *ep, struct smr_cmd *cmd)
 		if (pend->rx_entry)
 			ep->srx->owner_ops->free_entry(pend->rx_entry);
 
+		smr_ifm_unlink(pend);
 		ofi_buf_free(pend);
 	}
 
@@ -456,6 +460,9 @@ static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 			OFI_COPY_IOV_TO_BUF : OFI_COPY_BUF_TO_IOV;
 
 	pend->bytes_done = 0;
+	pend->dsa_busy = false;
+	dlist_init(&pend->ifm_entry);
+	pend->ifm_peer = cmd->hdr.rx_id;
 	if (iov) {
 		memcpy(pend->iov, iov, sizeof(*iov) * iov_count);
 		pend->iov_count = iov_count;
@@ -465,6 +472,117 @@ static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 			memset(pend->mr, 0, sizeof(*mr) * iov_count);
 	}
 	pend->rx_entry = rx_entry;
+}
+
+static bool smr_peer_dead(struct smr_ep *ep, int16_t id)
+{
+	struct smr_peer *peer = &ep->map->peers[id];
+	struct pollfd pfd;
+	struct stat sts;
+	char path[32];
+
+	if (!peer->region)
+		return true;
+
+	if (peer->pid_fd >= 0) {
+		pfd.fd = peer->pid_fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		return poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN);
+	}
+
+	snprintf(path, sizeof(path), "/proc/%d", peer->region->pid);
+	return stat(path, &sts) == -1 && errno == ENOENT;
+}
+
+static bool smr_peer_check(struct smr_ep *ep, int16_t id)
+{
+	uint8_t *state = &ep->peer_state[id];
+
+	if (*state == SMR_PEER_UNKNOWN)
+		*state = smr_peer_dead(ep, id) ? SMR_PEER_DEAD : SMR_PEER_ALIVE;
+
+	return *state == SMR_PEER_DEAD;
+}
+
+static void smr_ifm_abort_dead(struct smr_ep *ep)
+{
+	struct smr_cmd_ctx *cmd_ctx;
+	struct smr_pend_entry *pend, *async;
+	struct dlist_entry *tmp, *async_tmp;
+	int ret;
+
+	dlist_foreach_container_safe(&ep->ifm_list, struct smr_pend_entry,
+				     pend, ifm_entry, tmp) {
+		if (ep->peer_state[pend->ifm_peer] != SMR_PEER_DEAD)
+			continue;
+
+		if (pend->dsa_busy)
+			continue;
+
+		dlist_remove_init(&pend->ifm_entry);
+		dlist_foreach_container_safe(&ep->async_cpy_list,
+					     struct smr_pend_entry, async,
+					     entry, async_tmp) {
+			if (async == pend)
+				dlist_remove(&async->entry);
+		}
+
+		if (pend->rx_entry && pend->rx_entry->peer_context) {
+			cmd_ctx = pend->rx_entry->peer_context;
+			cmd_ctx->cmd->hdr.smr_flags |= SMR_OP_ERROR;
+			cmd_ctx->pend = NULL;
+			ofi_buf_free(pend);
+			continue;
+		}
+
+		ret = smr_write_err_comp(ep->util_ep.rx_cq, pend->comp_ctx,
+					 pend->comp_flags, 0, -FI_ECONNRESET);
+		if (ret) {
+			FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+				"unable to report an aborted receive\n");
+		}
+		if (pend->rx_entry)
+			ep->srx->owner_ops->free_entry(pend->rx_entry);
+		ofi_buf_free(pend);
+	}
+
+	ret = smr_reclaim_ifbs(ep->region, ep->peer_state);
+	if (ret) {
+		FI_INFO(&smr_prov, FI_LOG_EP_CTRL,
+			"reclaimed %d buffers of dead peers\n", ret);
+	}
+}
+
+static void smr_ifm_abort_peer(struct smr_ep *ep, int16_t peer)
+{
+	ep->peer_state[peer] = SMR_PEER_DEAD;
+	smr_ifm_abort_dead(ep);
+	ep->peer_state[peer] = SMR_PEER_UNKNOWN;
+}
+
+static void smr_ifm_scan(struct smr_ep *ep)
+{
+	struct smr_pend_entry *pend;
+	int16_t owner;
+	bool dead = false;
+	int i;
+
+	dlist_foreach_container(&ep->ifm_list, struct smr_pend_entry, pend,
+				ifm_entry)
+		dead |= smr_peer_check(ep, pend->ifm_peer);
+
+	for (i = 0; i < SMR_IFB_POOL_SIZE; i++) {
+		owner = smr_ifb_slotmap_owner(&smr_ifb_pool(ep->region)->map,
+					      i);
+		if (owner != OFI_SLOT_NO_OWNER)
+			dead |= smr_peer_check(ep, owner);
+	}
+
+	if (dead)
+		smr_ifm_abort_dead(ep);
+
+	memset(ep->peer_state, SMR_PEER_UNKNOWN, smr_max_peers);
 }
 
 static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
@@ -496,6 +614,8 @@ static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 		cmd->hdr.rx_ctx = 0;
 		ofi_buf_free(pend);
 		ret = FI_SUCCESS;
+	} else {
+		smr_ifm_link(ep, pend);
 	}
 
 	return ret;
@@ -821,6 +941,8 @@ static int smr_progress_sar_atomic(struct smr_ep *ep, struct smr_cmd *cmd,
 		cmd->hdr.rx_ctx = 0;
 		ofi_buf_free(pend);
 		ret = FI_SUCCESS;
+	} else {
+		smr_ifm_link(ep, pend);
 	}
 
 	return (int) ret;
@@ -888,6 +1010,24 @@ static int smr_copy_saved(struct smr_cmd_ctx *cmd_ctx,
 
 	comp_flags = smr_rx_cq_flags(rx_entry->flags,
 				     cmd_ctx->cmd->hdr.smr_flags);
+	if (cmd_ctx->cmd->hdr.smr_flags & SMR_OP_ERROR) {
+		while (!slist_empty(&cmd_ctx->buf_list)) {
+			slist_remove_head_container(&cmd_ctx->buf_list,
+						    struct smr_unexp_buf, buf,
+						    entry);
+			ofi_buf_free(buf);
+		}
+		ret = smr_write_err_comp(cmd_ctx->ep->util_ep.rx_cq,
+					 rx_entry->context, comp_flags,
+					 cmd_ctx->cmd->hdr.tag, -FI_ECONNRESET);
+		if (ret) {
+			FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+				"unable to report an aborted receive\n");
+		}
+		cmd_ctx->ep->srx->owner_ops->free_entry(rx_entry);
+		return FI_SUCCESS;
+	}
+
 	while (!slist_empty(&cmd_ctx->buf_list)) {
 		slist_remove_head_container(&cmd_ctx->buf_list,
 					    struct smr_unexp_buf, buf, entry);
@@ -978,9 +1118,10 @@ static void smr_progress_connreq(struct smr_ep *ep, struct smr_cmd *cmd)
 
 	assert(peer_smr);
 	if (peer_smr->pid != (int) cmd->hdr.cq_data) {
-		/* TODO track and update/complete in error any transfers
-		 * to or from old mapping
+		/* TODO complete in error any non-IFM transfers to or from
+		 * the old mapping
 		 */
+		smr_ifm_abort_peer(ep, idx);
 		ofi_genlock_lock(&ep->util_ep.av->lock);
 		smr_unmap_region(ep->map, idx, false);
 		smr_map_to_region(ep->map, idx);
@@ -1125,6 +1266,7 @@ static int smr_unexp_sar(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 	cmd->hdr.rx_ctx = (uintptr_t) sar_entry;
 
 	smr_init_rx_pend(sar_entry, cmd, rx_entry, NULL, NULL, 0);
+	smr_ifm_link(ep, sar_entry);
 	cmd_ctx->pend = sar_entry;
 
 	ret = smr_buffer_sar(ep, sar_entry,
@@ -1664,6 +1806,12 @@ void smr_ep_progress(struct util_ep *util_ep)
 		smr_dsa_progress(ep);
 
 	smr_progress_return(ep);
+
+	if (!dlist_empty(&ep->ifm_list) &&
+	    ++ep->ifm_scan >= smr_env.ifm_scan_interval) {
+		ep->ifm_scan = 0;
+		smr_ifm_scan(ep);
+	}
 
 	if (!slist_empty(&ep->overflow_list))
 		smr_progress_overflow(ep);

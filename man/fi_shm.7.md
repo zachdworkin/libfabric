@@ -189,6 +189,14 @@ The *shm* provider checks for the following environment variables:
     shm to support unlimited unexpected messaging (memory permitting).
     Default: 1
 
+*FI_SHM_IFM_SCAN_INTERVAL*
+ :  Number of progress calls between checks for peers that died while messages
+    from them were in flight. A check looks at each such peer once. Buffers
+    held by a dead peer are returned to the pool and its pending receives
+    complete with -FI_ECONNRESET. The check runs only while a message is in
+    flight. A value of 0 selects the default.
+    Default: 1024
+
 # SEE ALSO
 
 [`fabric`(7)](fabric.7.html),
