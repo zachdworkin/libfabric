@@ -302,7 +302,7 @@ static int dsa_idxd_init_wq_array(int shared, int numa_node,
 				continue;
 
 			if ((*dsa_ops.accfg_wq_get_max_transfer_size)(wq) <
-			    SMR_SAR_SIZE)
+			    SMR_IFB_SIZE)
 				continue;
 
 			/* The wq type should be user */
@@ -511,12 +511,12 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 	struct smr_dsa_context *dsa_ctx = ep->dsa_context;
 	struct dsa_cmd_context *cmd_ctx;
 	struct smr_region *peer_smr;
-	struct smr_freestack *sar_pool;
-	struct smr_sar_buf *smr_sar_buf;
+	struct smr_region *ifb_smr;
+	struct smr_ifb *smr_sar_buf;
 	size_t remaining_sar_size, remaining_iov_size, iov_len, iov_index = 0;
-	size_t iov_offset, sar_offset = 0, cmd_size = 0, dsa_bytes_pending = 0;
+	size_t iov_offset, ifb_offset = 0, cmd_size = 0, dsa_bytes_pending = 0;
 	int sar_index = 0, cmd_index = 0;
-	char *iov_buf = NULL, *sar_buf = NULL;
+	char *iov_buf = NULL, *ifb = NULL;
 	struct dsa_hw_desc *desc = NULL;
 
 	assert(smr_env.use_dsa_sar);
@@ -542,18 +542,18 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 		iov_offset -= iov_len;
 	}
 
-	sar_pool = smr_pend_sar_pool(ep, pend);
+	ifb_smr = smr_pend_ifb_region(ep, pend);
 	while ((iov_index < pend->iov_count) &&
 	       (sar_index < pend->cmd->data.buf_batch_size) &&
 	       (cmd_index < MAX_CMD_BATCH_SIZE)) {
-		smr_sar_buf = smr_freestack_get_entry_from_index(
-				sar_pool, pend->cmd->data.sar[sar_index]);
+		smr_sar_buf = smr_ifb_addr_at(ifb_smr,
+					      pend->cmd->data.ifb[sar_index]);
 		iov_len = pend->iov[iov_index].iov_len;
 
 		iov_buf = (char *)pend->iov[iov_index].iov_base + iov_offset;
-		sar_buf = (char *)smr_sar_buf->buf + sar_offset;
+		ifb = (char *)smr_sar_buf->buf + ifb_offset;
 
-		remaining_sar_size = SMR_SAR_SIZE - sar_offset;
+		remaining_sar_size = SMR_IFB_SIZE - ifb_offset;
 		remaining_iov_size = iov_len - iov_offset;
 		cmd_size = MIN(remaining_iov_size, remaining_sar_size);
 		assert(cmd_size > 0);
@@ -561,11 +561,11 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 		desc = dsa_alloc_desc(cmd_ctx, ep->dsa_context);
 
 		if (pend->sar_dir == OFI_COPY_BUF_TO_IOV)
-			dsa_prepare_desc(desc, cmd_size, (uintptr_t) sar_buf,
+			dsa_prepare_desc(desc, cmd_size, (uintptr_t) ifb,
 					 (uintptr_t) iov_buf);
 		else
 			dsa_prepare_desc(desc, cmd_size, (uintptr_t) iov_buf,
-					 (uintptr_t) sar_buf);
+					 (uintptr_t) ifb);
 
 		dsa_desc_submit(ep->dsa_context, desc);
 
@@ -575,16 +575,16 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 		if (remaining_sar_size > remaining_iov_size) {
 			iov_index++;
 			iov_offset = 0;
-			sar_offset += cmd_size;
+			ifb_offset += cmd_size;
 		} else if (remaining_sar_size < remaining_iov_size) {
 			sar_index++;
-			sar_offset = 0;
+			ifb_offset = 0;
 			iov_offset += cmd_size;
 		} else {
 			iov_index++;
 			iov_offset = 0;
 			sar_index++;
-			sar_offset = 0;
+			ifb_offset = 0;
 		}
 	}
 	assert(dsa_bytes_pending > 0);
@@ -637,7 +637,7 @@ static void dsa_complete_tx_work(struct smr_ep *ep, struct smr_pend_entry *pend)
 				FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
 					"unable to process tx completion\n");
 
-			smr_free_sar_bufs(ep, pend->cmd, pend);
+			smr_free_ifbs(ep, pend->cmd, pend);
 
 			smr_peer_data(ep->region)[pend->cmd->hdr.tx_id].sar_status =
 								SMR_SAR_FREE;

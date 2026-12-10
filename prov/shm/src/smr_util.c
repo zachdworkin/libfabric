@@ -101,11 +101,12 @@ void smr_init_max_peers(void)
 size_t smr_calculate_size_offsets(size_t tx_count, size_t rx_count,
 				  size_t *cmd_offset, size_t *cs_offset,
 				  size_t *inject_offset, size_t *rq_offset,
-				  size_t *sar_offset, size_t *peer_offset,
-				  size_t *name_offset)
+				  size_t *ifb_offset,
+				  size_t *peer_offset, size_t *name_offset)
 {
 	size_t cmd_queue_offset, cmd_stack_offset, inject_pool_offset;
-	size_t ret_queue_offset, sar_pool_offset, peer_data_offset;
+	size_t ret_queue_offset, ifb_pool_offset;
+	size_t peer_data_offset;
 	size_t ep_name_offset, tx_size, rx_size, total_size;
 
 	tx_size = roundup_power_of_two(tx_count);
@@ -120,10 +121,12 @@ size_t smr_calculate_size_offsets(size_t tx_count, size_t rx_count,
 	ret_queue_offset = cmd_stack_offset +
 		freestack_size(sizeof(struct smr_cmd), tx_size);
 	ret_queue_offset = ofi_get_aligned_size(ret_queue_offset, 64);
-	sar_pool_offset = ret_queue_offset + sizeof(struct smr_return_queue) +
-		sizeof(struct smr_return_queue_entry) * tx_size;
-	peer_data_offset = sar_pool_offset +
-		freestack_size(sizeof(struct smr_sar_buf), SMR_SAR_POOL_SIZE);
+	ifb_pool_offset = ofi_get_aligned_size(ret_queue_offset +
+		sizeof(struct smr_return_queue) +
+		sizeof(struct smr_return_queue_entry) * tx_size,
+		SMR_ALIGN_BOUNDARY);
+	peer_data_offset = ofi_get_aligned_size(ifb_pool_offset +
+		sizeof(struct smr_ifb_pool), 64);
 	ep_name_offset = peer_data_offset + sizeof(struct smr_peer_data) *
 		smr_max_peers;
 
@@ -137,8 +140,8 @@ size_t smr_calculate_size_offsets(size_t tx_count, size_t rx_count,
 		*inject_offset = inject_pool_offset;
 	if (rq_offset)
 		*rq_offset = ret_queue_offset;
-	if (sar_offset)
-		*sar_offset = sar_pool_offset;
+	if (ifb_offset)
+		*ifb_offset = ifb_pool_offset;
 	if (peer_offset)
 		*peer_offset = peer_data_offset;
 	if (name_offset)
@@ -194,7 +197,7 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 {
 	struct smr_ep_name *ep_name;
 	size_t total_size, cmd_queue_offset, ret_queue_offset, peer_data_offset;
-	size_t cmd_stack_offset, inject_pool_offset, sar_pool_offset;
+	size_t cmd_stack_offset, inject_pool_offset, ifb_pool_offset;
 	size_t name_offset;
 	int fd, ret, i;
 	void *mapped_addr;
@@ -205,7 +208,7 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 	total_size = smr_calculate_size_offsets(
 				tx_size, rx_size, &cmd_queue_offset,
 				&cmd_stack_offset, &inject_pool_offset,
-				&ret_queue_offset, &sar_pool_offset,
+				&ret_queue_offset, &ifb_pool_offset,
 				&peer_data_offset, &name_offset);
 
 	fd = shm_open(attr->name, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
@@ -288,10 +291,10 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 	(*smr)->cmd_stack_offset = cmd_stack_offset;
 	(*smr)->inject_pool_offset = inject_pool_offset;
 	(*smr)->ret_queue_offset = ret_queue_offset;
-	(*smr)->sar_pool_offset = sar_pool_offset;
+	(*smr)->ifb_pool_offset = ifb_pool_offset;
 	(*smr)->peer_data_offset = peer_data_offset;
 	(*smr)->name_offset = name_offset;
-	(*smr)->max_sar_buf_per_peer = SMR_BUF_BATCH_MAX;
+	(*smr)->max_ifb_per_peer = SMR_BUF_BATCH_MAX;
 
 	smr_cmd_queue_init(smr_cmd_queue(*smr), rx_size, NULL);
 	smr_freestack_init(smr_inject_pool(*smr), rx_size,
@@ -300,8 +303,7 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 
 	smr_freestack_init(smr_cmd_stack(*smr), tx_size,
 			   sizeof(struct smr_cmd));
-	smr_freestack_init(smr_sar_pool(*smr), SMR_SAR_POOL_SIZE,
-			   sizeof(struct smr_sar_buf));
+	smr_ifb_slotmap_init(&smr_ifb_pool(*smr)->map);
 	for (i = 0; i < smr_max_peers; i++) {
 		smr_peer_data(*smr)[i].id = -1;
 		smr_peer_data(*smr)[i].sar_status = SMR_SAR_FREE;
@@ -310,6 +312,7 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 	}
 
 	ofi_spin_init(&(*smr)->inject_lock);
+	ofi_spin_init(&(*smr)->ifb_lock);
 	strncpy((char *) smr_name(*smr), attr->name, total_size - name_offset);
 
 	/* Must be set last to signal full initialization to peers */

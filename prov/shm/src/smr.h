@@ -246,7 +246,7 @@ static inline void *smr_get_ptr(void *base, uint64_t offset)
 
 struct smr_unexp_buf {
 	struct slist_entry entry;
-	char buf[SMR_SAR_SIZE];
+	char buf[SMR_IFB_SIZE];
 };
 
 #define smr_ep_rx_flags(smr_ep) ((smr_ep)->util_ep.rx_op_flags)
@@ -326,14 +326,14 @@ static inline bool smr_ipc_valid(struct smr_ep *ep, struct smr_region *peer_smr,
 		smr_peer_data(peer_smr)[peer_id].ipc_valid);
 }
 
-static inline struct smr_freestack *smr_pend_sar_pool(
+static inline struct smr_region *smr_pend_ifb_region(
 			struct smr_ep *ep, struct smr_pend_entry *pend)
 {
 	if (pend->type == SMR_TX_ENTRY)
-		return smr_sar_pool(ep->region);
-	return smr_sar_pool(smr_peer_region(ep, pend->cmd->hdr.rx_id));
+		return smr_peer_region(ep, pend->cmd->hdr.tx_id);
+	return ep->region;
 }
-void smr_free_sar_bufs(struct smr_ep *ep, struct smr_cmd *cmd,
+void smr_free_ifbs(struct smr_ep *ep, struct smr_cmd *cmd,
 		       struct smr_pend_entry *pending);
 
 void smr_try_send_cmd(struct smr_ep *ep, struct smr_cmd *cmd);

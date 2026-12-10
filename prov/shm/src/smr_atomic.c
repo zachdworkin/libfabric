@@ -233,17 +233,17 @@ static ssize_t smr_copy_atomic_tx_sar(struct smr_ep *ep,
 				      struct smr_pend_entry *pend)
 {
 	struct smr_cmd *cmd = pend->cmd;
-	struct smr_sar_buf *sar_buf;
+	struct smr_ifb *ifb;
 	size_t chunk_cap, len;
 	ssize_t copied;
 
-	sar_buf = smr_freestack_get_entry_from_index(smr_sar_pool(ep->region),
-						     cmd->data.sar[0]);
+	ifb = smr_ifb_addr_at(smr_peer_region(ep, cmd->hdr.tx_id),
+			      cmd->data.ifb[0]);
 	if (pend->bytes_done < pend->tx_bytes_done) {
 		len = pend->tx_bytes_done - pend->bytes_done;
 		copied = ofi_copy_to_mr_iov(pend->mr, pend->iov,
 					    pend->iov_count, pend->bytes_done,
-					    sar_buf->buf, len);
+					    ifb->buf, len);
 		if (copied != (ssize_t) len)
 			return copied < 0 ? copied : -FI_ETRUNC;
 		pend->bytes_done = pend->tx_bytes_done;
@@ -253,11 +253,11 @@ static ssize_t smr_copy_atomic_tx_sar(struct smr_ep *ep,
 		return FI_SUCCESS;
 
 	chunk_cap = (cmd->hdr.op == ofi_op_atomic_compare) ?
-		    SMR_SAR_SIZE / 2 : SMR_SAR_SIZE;
+		    SMR_IFB_SIZE / 2 : SMR_IFB_SIZE;
 	len = MIN(cmd->hdr.size - pend->tx_bytes_done, chunk_cap);
 
 	if (cmd->hdr.atomic_op != FI_ATOMIC_READ) {
-		copied = ofi_copy_from_mr_iov(sar_buf->buf, len, pend->src_mr,
+		copied = ofi_copy_from_mr_iov(ifb->buf, len, pend->src_mr,
 					      pend->src_iov,
 					      pend->src_iov_count,
 					      pend->tx_bytes_done);
@@ -265,7 +265,7 @@ static ssize_t smr_copy_atomic_tx_sar(struct smr_ep *ep,
 			return copied < 0 ? copied : -FI_ETRUNC;
 	}
 	if (cmd->hdr.op == ofi_op_atomic_compare) {
-		copied = ofi_copy_from_mr_iov(sar_buf->buf + SMR_SAR_SIZE / 2,
+		copied = ofi_copy_from_mr_iov(ifb->buf + SMR_IFB_SIZE / 2,
 					      len, pend->comp_mr,
 					      pend->comp_iov,
 					      pend->comp_iov_count,
@@ -292,16 +292,19 @@ static int smr_do_atomic_sar(
 			size_t size, void *context, uint8_t smr_flags,
 			struct smr_cmd *cmd)
 {
+	struct smr_region *peer_smr = smr_peer_region(ep, tx_id);
 	struct smr_pend_entry *pend;
 	ssize_t ret;
 
 	if (smr_peer_data(ep->region)[tx_id].sar_status ||
-	    smr_freestack_isempty(smr_sar_pool(ep->region)))
+	    smr_get_ifbs(peer_smr, rx_id, 1, cmd->data.ifb) != 1)
 		return -FI_EAGAIN;
 
 	pend = ofi_buf_alloc(ep->pend_pool);
-	if (!pend)
+	if (!pend) {
+		smr_return_ifb(peer_smr, cmd->data.ifb[0]);
 		return -FI_ENOMEM;
+	}
 
 	smr_generic_format(cmd, tx_id, rx_id, op, 0, 0, smr_flags);
 	smr_generic_atomic_format(cmd, datatype, atomic_op);
@@ -309,7 +312,6 @@ static int smr_do_atomic_sar(
 	cmd->hdr.size = size;
 	cmd->hdr.tx_ctx = (uintptr_t) pend;
 	cmd->data.buf_batch_size = 1;
-	cmd->data.sar[0] = smr_freestack_pop_by_index(smr_sar_pool(ep->region));
 
 	smr_format_tx_pend(pend, cmd, context, res_desc, resultv,
 			   result_count, op_flags);
@@ -333,7 +335,7 @@ static int smr_do_atomic_sar(
 
 	ret = smr_copy_atomic_tx_sar(ep, pend);
 	if (ret) {
-		smr_return_sar_buf_by_index(ep->region, cmd->data.sar[0]);
+		smr_return_ifb(peer_smr, cmd->data.ifb[0]);
 		ofi_buf_free(pend);
 		return (int) ret;
 	}

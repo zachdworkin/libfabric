@@ -71,14 +71,14 @@ void smr_try_send_cmd(struct smr_ep *ep, struct smr_cmd *cmd)
 	smr_progress_overflow(ep);
 }
 
-void smr_free_sar_bufs(struct smr_ep *ep, struct smr_cmd *cmd,
+void smr_free_ifbs(struct smr_ep *ep, struct smr_cmd *cmd,
 		       struct smr_pend_entry *pending)
 {
+	struct smr_region *peer_smr = smr_peer_region(ep, cmd->hdr.tx_id);
 	int i;
 
-	for (i = cmd->data.buf_batch_size - 1; i >= 0; i--) {
-		smr_return_sar_buf_by_index(ep->region, cmd->data.sar[i]);
-	}
+	for (i = cmd->data.buf_batch_size - 1; i >= 0; i--)
+		smr_return_ifb(peer_smr, cmd->data.ifb[i]);
 	smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status = SMR_SAR_FREE;
 }
 
@@ -112,7 +112,7 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 		break;
 	case smr_proto_sar:
 		if (cmd->hdr.smr_flags & SMR_OP_ERROR) {
-			smr_free_sar_bufs(ep, cmd, pend);
+			smr_free_ifbs(ep, cmd, pend);
 			return -FI_EIO;
 		}
 
@@ -125,12 +125,12 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 
 			if (ret) {
 				cmd->hdr.smr_flags |= SMR_OP_ERROR;
-				smr_free_sar_bufs(ep, cmd, pend);
+				smr_free_ifbs(ep, cmd, pend);
 				return -FI_EIO;
 			}
 
 			if (pend->bytes_done == cmd->hdr.size) {
-				smr_free_sar_bufs(ep, cmd, pend);
+				smr_free_ifbs(ep, cmd, pend);
 				return FI_SUCCESS;
 			}
 			smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status =
@@ -140,7 +140,7 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 		}
 
 		if (pend->bytes_done == cmd->hdr.size) {
-			smr_free_sar_bufs(ep, cmd, pend);
+			smr_free_ifbs(ep, cmd, pend);
 			return FI_SUCCESS;
 		}
 
@@ -323,7 +323,7 @@ static int smr_buffer_sar(struct smr_ep *ep, struct smr_pend_entry *sar_entry,
 			  struct smr_cmd_ctx *cmd_ctx)
 {
 	struct smr_region *peer_smr;
-	struct smr_sar_buf *sar_buf;
+	struct smr_ifb *ifb;
 	struct smr_unexp_buf *buf;
 	struct smr_cmd *cmd = cmd_ctx->cmd;
 	size_t bytes;
@@ -346,13 +346,11 @@ static int smr_buffer_sar(struct smr_ep *ep, struct smr_pend_entry *sar_entry,
 		}
 		slist_insert_tail(&buf->entry, &cmd_ctx->buf_list);
 
-		sar_buf = smr_freestack_get_entry_from_index(
-						smr_sar_pool(peer_smr),
-						cmd->data.sar[next_buf]);
+		ifb = smr_ifb_addr_at(ep->region, cmd->data.ifb[next_buf]);
 		bytes = MIN(cmd->hdr.size - sar_entry->bytes_done,
-			    SMR_SAR_SIZE);
+			    SMR_IFB_SIZE);
 
-		memcpy(buf->buf, sar_buf->buf, bytes);
+		memcpy(buf->buf, ifb->buf, bytes);
 
 		sar_entry->bytes_done += bytes;
 		next_buf++;
@@ -750,11 +748,10 @@ static ssize_t smr_copy_atomic_rx_sar(struct smr_ep *ep,
 				      struct smr_pend_entry *pend)
 {
 	struct smr_cmd *cmd = pend->cmd;
-	struct smr_region *peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
-	struct smr_sar_buf *sar_buf;
+	struct smr_ifb *ifb;
 	size_t dt_size = ofi_datatype_size(cmd->hdr.datatype);
 	size_t chunk_cap = (cmd->hdr.op == ofi_op_atomic_compare) ?
-			   SMR_SAR_SIZE / 2 : SMR_SAR_SIZE;
+			   SMR_IFB_SIZE / 2 : SMR_IFB_SIZE;
 	size_t chunk_len = MIN(cmd->hdr.size - pend->bytes_done, chunk_cap);
 	size_t copied = 0, skip = pend->bytes_done, len, step;
 	uint8_t *src, *comp;
@@ -763,11 +760,10 @@ static ssize_t smr_copy_atomic_rx_sar(struct smr_ep *ep,
 	if (OFI_UNLIKELY(!dt_size))
 		return -FI_EINVAL;
 
-	sar_buf = smr_freestack_get_entry_from_index(smr_sar_pool(peer_smr),
-						     cmd->data.sar[0]);
-	src = (uint8_t *) sar_buf->buf;
+	ifb = smr_ifb_addr_at(ep->region, cmd->data.ifb[0]);
+	src = (uint8_t *) ifb->buf;
 	comp = (cmd->hdr.op == ofi_op_atomic_compare) ?
-	       src + SMR_SAR_SIZE / 2 : NULL;
+	       src + SMR_IFB_SIZE / 2 : NULL;
 
 	for (i = 0; i < pend->iov_count && copied < chunk_len; i++) {
 		if (skip >= pend->iov[i].iov_len) {
@@ -900,7 +896,7 @@ static int smr_copy_saved(struct smr_cmd_ctx *cmd_ctx,
 					    rx_entry->iov, rx_entry->count,
 					    bytes, buf->buf,
 					    MIN(cmd_ctx->cmd->hdr.size - bytes,
-						SMR_SAR_SIZE));
+						SMR_IFB_SIZE));
 		ofi_buf_free(buf);
 	}
 
@@ -997,8 +993,8 @@ static void smr_progress_connreq(struct smr_ep *ep, struct smr_cmd *cmd)
 	smr_peer_data(ep->region)[idx].local_region = (uintptr_t) peer_smr;
 
 	assert(ep->map->num_peers > 0);
-	ep->region->max_sar_buf_per_peer =
-		smr_sar_bufs_per_peer(ep->map->num_peers);
+	ep->region->max_ifb_per_peer =
+		smr_ifbs_per_peer(ep->map->num_peers);
 
 	//set last to indicate to peer that setup is complete
 	smr_peer_data(peer_smr)[cmd->hdr.tx_id].id = idx;
@@ -1081,10 +1077,10 @@ static int smr_unexp_iov(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 		}
 
 		iov.iov_base = buf->buf;
-		iov.iov_len = SMR_SAR_SIZE;
+		iov.iov_len = SMR_IFB_SIZE;
 
 		cmd->hdr.size = MIN(cmd_ctx->cmd->hdr.size - bytes,
-				    SMR_SAR_SIZE);
+				    SMR_IFB_SIZE);
 		ret = smr_progress_iov(ep, cmd, NULL, NULL, &iov, 1);
 		if (ret) {
 			ofi_buf_free(buf);
@@ -1174,9 +1170,9 @@ static int smr_unexp_ipc(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 		}
 
 		iov.iov_base = buf->buf;
-		iov.iov_len = SMR_SAR_SIZE;
+		iov.iov_len = SMR_IFB_SIZE;
 
-		cmd_ctx->cmd->hdr.size = MIN(total_size - bytes, SMR_SAR_SIZE);
+		cmd_ctx->cmd->hdr.size = MIN(total_size - bytes, SMR_IFB_SIZE);
 		cmd_ctx->cmd->data.ipc_info.offset = cmd->data.ipc_info.offset + bytes;
 
 		/* Stage synchronously so the cmd can be returned to the sender
@@ -1190,7 +1186,7 @@ static int smr_unexp_ipc(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 
 		bytes += cmd_ctx->cmd->hdr.size;
 		ofi_consume_iov(cmd->data.iov, &cmd->data.iov_count,
-				SMR_SAR_SIZE);
+				SMR_IFB_SIZE);
 
 		slist_insert_tail(&buf->entry, &cmd_ctx->buf_list);
 	}

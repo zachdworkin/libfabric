@@ -36,13 +36,14 @@
 #include "ofi.h"
 #include "ofi_atomic_queue.h"
 #include "ofi_lock.h"
+#include "ofi_slotmap.h"
 #include "ofi_xpmem.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SMR_VERSION	11
+#define SMR_VERSION	12
 
 struct smr_env {
 	int	disable_cma;
@@ -161,7 +162,7 @@ struct smr_cmd_data {
 		};
 		struct {
 			uint32_t	buf_batch_size;
-			int16_t		sar[SMR_BUF_BATCH_MAX];
+			int16_t		ifb[SMR_BUF_BATCH_MAX];
 		};
 		struct ipc_info		ipc_info;
 	};
@@ -186,7 +187,7 @@ static_assert(sizeof(struct smr_cmd) == SMR_CMD_SIZE,
 #define SMR_INJECT_SIZE		4096
 #define SMR_COMP_INJECT_SIZE	(SMR_INJECT_SIZE / 2)
 #define SMR_MAX_GDRCOPY_SIZE    3072
-#define SMR_SAR_SIZE		32768
+#define SMR_IFB_SIZE		32768
 
 #define SMR_DIR		"/dev/shm/"
 #define SMR_NAME_MAX	256
@@ -234,7 +235,9 @@ struct smr_peer {
 };
 
 #define SMR_MAX_PEERS	256
-#define SMR_SAR_POOL_SIZE	256
+#define SMR_IFB_POOL_SIZE	256
+
+OFI_DECLARE_SLOTMAP(smr_ifb_slotmap, SMR_IFB_POOL_SIZE);
 #define SMR_PREFETCH_SZ	128
 
 struct smr_region {
@@ -246,7 +249,7 @@ struct smr_region {
 			uint8_t			self_vma_caps;
 			uint8_t			peer_vma_caps;
 
-			uint16_t		max_sar_buf_per_peer;
+			uint16_t		max_ifb_per_peer;
 			struct ofi_xpmem_pinfo	xpmem_self;
 			struct ofi_xpmem_pinfo	xpmem_peer;
 
@@ -258,9 +261,12 @@ struct smr_region {
 
 			size_t			total_size;
 
-			ofi_spin_t		inject_lock;
+			ofi_spin_t		inject_lock
+				__attribute__ ((aligned(64)));
+			ofi_spin_t		ifb_lock
+				__attribute__ ((aligned(64)));
 		};
-		uint8_t		pad[SMR_PREFETCH_SZ];
+		uint8_t		pad[2 * SMR_PREFETCH_SZ];
 	};
 
 	struct {
@@ -269,7 +275,7 @@ struct smr_region {
 		size_t			inject_pool_offset;
 		size_t			cmd_stack_offset;
 		size_t			ret_queue_offset;
-		size_t			sar_pool_offset;
+		size_t			ifb_pool_offset;
 		size_t			peer_data_offset;
 		size_t			name_offset;
 	} __attribute__ ((aligned(64)));
@@ -279,6 +285,9 @@ struct smr_region {
 static_assert(sizeof(struct smr_region) % SMR_PREFETCH_SZ == 64,
 	      "smr_region offsets need to be 128-byte sector aligned "
 	      "to maximize prefetching of command queue with offsets");
+static_assert(offsetof(struct smr_region, ifb_lock) -
+	      offsetof(struct smr_region, inject_lock) >= 64,
+	      "smr_region locks need separate cache lines");
 #endif
 
 static inline void smr_set_vma_cap(uint8_t *vma_cap, uint8_t type, bool avail)
@@ -302,8 +311,14 @@ struct smr_inject_buf {
 	};
 };
 
-struct smr_sar_buf {
-	uint8_t		buf[SMR_SAR_SIZE];
+struct smr_ifb {
+	uint8_t		buf[SMR_IFB_SIZE];
+};
+
+struct smr_ifb_pool {
+	struct smr_ifb_slotmap	map;
+	struct smr_ifb		bufs[SMR_IFB_POOL_SIZE]
+		__attribute__ ((aligned(SMR_ALIGN_BOUNDARY)));
 };
 
 struct smr_return_entry {
@@ -334,20 +349,25 @@ static inline struct smr_return_queue *smr_return_queue(struct smr_region *smr)
 	return (struct smr_return_queue *)
 			((char *) smr + smr->ret_queue_offset);
 }
-static inline uint16_t smr_sar_bufs_per_peer(int num_peers)
+static inline uint16_t smr_ifbs_per_peer(int num_peers)
 {
 	if (num_peers <= 0)
 		return SMR_BUF_BATCH_MAX;
-	return MAX(1, MIN(SMR_BUF_BATCH_MAX, SMR_SAR_POOL_SIZE / num_peers));
+	return MAX(1, MIN(SMR_BUF_BATCH_MAX, SMR_IFB_POOL_SIZE / num_peers));
 }
 
 static inline struct smr_peer_data *smr_peer_data(struct smr_region *smr)
 {
 	return (struct smr_peer_data *) ((char *) smr + smr->peer_data_offset);
 }
-static inline struct smr_freestack *smr_sar_pool(struct smr_region *smr)
+static inline struct smr_ifb_pool *smr_ifb_pool(struct smr_region *smr)
 {
-	return (struct smr_freestack *) ((char *) smr + smr->sar_pool_offset);
+	return (struct smr_ifb_pool *) ((char *) smr + smr->ifb_pool_offset);
+}
+static inline struct smr_ifb *smr_ifb_addr_at(struct smr_region *smr,
+					      size_t index)
+{
+	return &smr_ifb_pool(smr)->bufs[index];
 }
 static inline const char *smr_name(struct smr_region *smr)
 {
@@ -374,12 +394,23 @@ static inline void smr_return_inject_buf(struct smr_region *smr,
 	ofi_spin_unlock(&smr->inject_lock);
 }
 
-static inline void smr_return_sar_buf_by_index(struct smr_region *smr,
-					       size_t index)
+static inline int smr_get_ifbs(struct smr_region *smr, int16_t owner,
+			       int want, int16_t *index)
 {
-	ofi_spin_lock(&smr->inject_lock);
-	smr_freestack_push_by_index(smr_sar_pool(smr), index);
-	ofi_spin_unlock(&smr->inject_lock);
+	int count;
+
+	ofi_spin_lock(&smr->ifb_lock);
+	count = smr_ifb_slotmap_reserve(&smr_ifb_pool(smr)->map, owner,
+					want, index);
+	ofi_spin_unlock(&smr->ifb_lock);
+	return count;
+}
+
+static inline void smr_return_ifb(struct smr_region *smr, size_t index)
+{
+	ofi_spin_lock(&smr->ifb_lock);
+	smr_ifb_slotmap_release(&smr_ifb_pool(smr)->map, index);
+	ofi_spin_unlock(&smr->ifb_lock);
 }
 
 struct smr_attr {
@@ -392,8 +423,8 @@ struct smr_attr {
 size_t smr_calculate_size_offsets(size_t tx_count, size_t rx_count,
 				  size_t *cmd_offset, size_t *cs_offset,
 				  size_t *inject_offset, size_t *rq_offset,
-				  size_t *sar_offset, size_t *peer_offset,
-				  size_t *name_offset);
+				  size_t *ifb_offset,
+				  size_t *peer_offset, size_t *name_offset);
 void smr_cma_check(struct smr_region *region,
 		   struct smr_region *peer_region);
 void smr_cleanup(void);

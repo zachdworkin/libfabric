@@ -306,20 +306,20 @@ static int smr_format_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
 
 ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 {
-	struct smr_freestack *sar_pool;
-	struct smr_sar_buf *sar_buf;
+	struct smr_region *ifb_smr;
+	struct smr_ifb *ifb;
 	int next_sar_buf = 0;
 
-	sar_pool = smr_pend_sar_pool(ep, pend);
+	ifb_smr = smr_pend_ifb_region(ep, pend);
 	while (pend->bytes_done < pend->cmd->hdr.size &&
 	       next_sar_buf < pend->cmd->data.buf_batch_size) {
-		sar_buf = smr_freestack_get_entry_from_index(
-				sar_pool, pend->cmd->data.sar[next_sar_buf]);
+		ifb = smr_ifb_addr_at(ifb_smr,
+				      pend->cmd->data.ifb[next_sar_buf]);
 
 		pend->bytes_done += ofi_copy_mr_iov(
 					pend->mr, pend->iov, pend->iov_count,
-					pend->bytes_done, sar_buf->buf,
-					SMR_SAR_SIZE, pend->sar_dir);
+					pend->bytes_done, ifb->buf,
+					SMR_IFB_SIZE, pend->sar_dir);
 		next_sar_buf++;
 	}
 
@@ -334,20 +334,17 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 {
 	int i, ret;
 
-	if (ep->region->max_sar_buf_per_peer == 0 ||
-	    smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status ||
-	    !smr_freestack_avail(smr_sar_pool(ep->region)))
+	if (peer_smr->max_ifb_per_peer == 0 ||
+	    smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status)
 		return -FI_EAGAIN;
 
-	cmd->data.buf_batch_size = MIN3(
-				ep->region->max_sar_buf_per_peer,
-				(total_len + SMR_SAR_SIZE - 1) / SMR_SAR_SIZE,
-				smr_freestack_avail(smr_sar_pool(ep->region)));
-
-	for (i = 0; i < cmd->data.buf_batch_size; i++) {
-		cmd->data.sar[i] =
-			smr_freestack_pop_by_index(smr_sar_pool(ep->region));
-	}
+	cmd->data.buf_batch_size = smr_get_ifbs(
+			peer_smr, cmd->hdr.rx_id,
+			MIN(peer_smr->max_ifb_per_peer,
+			    (total_len + SMR_IFB_SIZE - 1) / SMR_IFB_SIZE),
+			cmd->data.ifb);
+	if (!cmd->data.buf_batch_size)
+		return -FI_EAGAIN;
 
 	cmd->hdr.proto = smr_proto_sar;
 	cmd->hdr.size = total_len;
@@ -355,10 +352,8 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 	if (cmd->hdr.op != ofi_op_read_req) {
 		ret = pend->sar_copy_fn(ep, pend);
 		if (ret < 0 && ret != -FI_EBUSY) {
-			for (i = cmd->data.buf_batch_size - 1; i >= 0; i--) {
-				smr_return_sar_buf_by_index(ep->region,
-							    cmd->data.sar[i]);
-			}
+			for (i = cmd->data.buf_batch_size - 1; i >= 0; i--)
+				smr_return_ifb(peer_smr, cmd->data.ifb[i]);
 			return -FI_EAGAIN;
 		}
 		smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status =
@@ -718,15 +713,15 @@ static int smr_ep_bind_cntr(struct smr_ep *ep, struct util_cntr *cntr,
 static int smr_discard(struct fi_peer_rx_entry *rx_entry)
 {
 	struct smr_cmd_ctx *cmd_ctx = rx_entry->peer_context;
-	struct smr_unexp_buf *sar_buf;
+	struct smr_unexp_buf *ifb;
 
 	dlist_remove(&cmd_ctx->entry);
 	while (!slist_empty(&cmd_ctx->buf_list)) {
 		slist_remove_head_container(
 				&cmd_ctx->buf_list,
-				struct smr_unexp_buf, sar_buf,
+				struct smr_unexp_buf, ifb,
 				entry);
-		ofi_buf_free(sar_buf);
+		ofi_buf_free(ifb);
 	}
 
 	if (cmd_ctx->cmd != &cmd_ctx->cmd_cpy &&
