@@ -63,6 +63,9 @@ static ssize_t smr_rma_fast(struct smr_ep *ep, struct smr_region *peer_smr,
 	int ret, i;
 	int64_t pos;
 
+	if (smr_peer_deferral_full(peer_smr, rx_id))
+		return -FI_EAGAIN;
+
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &cmd, &pos);
 	if (ret == -FI_ENOENT)
 		return -FI_EAGAIN;
@@ -153,6 +156,11 @@ static ssize_t smr_generic_rma(
 		ret = smr_rma_fast(ep, peer_smr, iov, iov_count, rma_iov,
 				   rma_count, desc, rx_id, tx_id, context, op,
 				   op_flags);
+		goto unlock;
+	}
+
+	if (smr_peer_deferral_full(peer_smr, rx_id)) {
+		ret = -FI_EAGAIN;
 		goto unlock;
 	}
 
@@ -347,6 +355,11 @@ static ssize_t smr_generic_rma_inject(
 	rma_iov.addr = addr;
 	rma_iov.len = len;
 	rma_iov.key = key;
+
+	if (smr_peer_deferral_full(peer_smr, rx_id)) {
+		ret = -FI_EAGAIN;
+		goto unlock;
+	}
 
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {

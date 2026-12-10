@@ -425,6 +425,11 @@ static ssize_t smr_generic_atomic(
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
+	if (smr_peer_deferral_full(peer_smr, rx_id)) {
+		ret = -FI_EAGAIN;
+		goto unlock;
+	}
+
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;
@@ -626,6 +631,11 @@ static ssize_t smr_atomic_inject(
 	peer_smr = smr_peer_region(ep, id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
+	if (smr_peer_deferral_full(peer_smr, peer_id)) {
+		ret = -FI_EAGAIN;
+		goto unlock;
+	}
+
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;

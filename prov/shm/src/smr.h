@@ -50,13 +50,16 @@ struct smr_ep {
 	struct ofi_bufpool	*cmd_ctx_pool;
 	struct ofi_bufpool	*unexp_buf_pool;
 	struct ofi_bufpool	*pend_pool;
+	struct ofi_bufpool	*defer_pool;
 
 	struct slist		overflow_list;
+	struct dlist_entry	deferred_list;
 	struct dlist_entry	ifm_list;
 	unsigned int		ifm_scan;
 	uint8_t			*peer_state;
 	struct smr_cmd		*held_ce;
 	int64_t			held_pos;
+	size_t			peer_deferral_limit;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -108,6 +111,12 @@ static inline void smr_ifm_signal(struct smr_ep *ep, struct smr_cmd *cmd,
 
 	__atomic_store_n(&smr_peer_data(peer_smr)[cmd->hdr.rx_id].ifm_status,
 			 status, __ATOMIC_RELEASE);
+}
+
+static inline bool smr_peer_deferral_full(struct smr_region *peer_smr,
+					  int64_t rx_id)
+{
+	return smr_peer_data(peer_smr)[rx_id].deferred_full;
 }
 
 static inline uint8_t smr_eager_get(struct smr_cmd *cmd)
@@ -210,6 +219,14 @@ int smr_query_atomic(struct fid_domain *domain, enum fi_datatype datatype,
 enum {
 	SMR_TX_ENTRY,
 	SMR_RX_ENTRY,
+};
+
+struct smr_deferred {
+	struct dlist_entry		entry;
+	struct fi_peer_rx_entry		*rx_entry;
+	struct smr_cmd			*cmd;
+	int16_t				peer;
+	struct smr_cmd			cmd_cpy;
 };
 
 struct smr_pend_entry {

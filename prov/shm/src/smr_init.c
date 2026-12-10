@@ -44,6 +44,7 @@ struct smr_env smr_env = {
 	.use_xpmem = false,
 	.buffer_threshold = 1,
 	.ifm_scan_interval = 1024,
+	.peer_deferral_limit = 0,
 };
 
 static void smr_init_env(void)
@@ -60,6 +61,8 @@ static void smr_init_env(void)
 			    &smr_env.ifm_scan_interval);
 	if (!smr_env.ifm_scan_interval)
 		smr_env.ifm_scan_interval = 1024;
+	fi_param_get_size_t(&smr_prov, "peer_deferral_limit",
+			    &smr_env.peer_deferral_limit);
 }
 
 static void smr_resolve_addr(const char *node, const char *service,
@@ -239,6 +242,10 @@ SHM_INI
 	fi_param_define(&smr_prov, "ifm_scan_interval", FI_PARAM_SIZE_T,
 			"Number of progress calls between checks for peers that "
 			"died with messages in flight. (default: 1024)");
+	fi_param_define(&smr_prov, "peer_deferral_limit", FI_PARAM_SIZE_T,
+			"Number of commands held back for a peer behind its "
+			"in-flight message before its new sends fail with "
+			"-FI_EAGAIN. (default: the rx size)");
 
 	smr_init_env();
 	smr_init_max_peers();

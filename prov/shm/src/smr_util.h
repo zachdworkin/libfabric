@@ -52,6 +52,7 @@ struct smr_env {
 	int	use_xpmem;
 	size_t	buffer_threshold;
 	size_t	ifm_scan_interval;
+	size_t	peer_deferral_limit;
 };
 
 extern struct smr_env smr_env;
@@ -205,6 +206,8 @@ enum smr_ifm_status {
 struct smr_peer_data {
 	int64_t			id;
 	uint32_t		ifm_status;
+	uint32_t		deferred_cnt;
+	uint8_t			deferred_full;
 	uint16_t		name_sent;
 	uint16_t		ipc_valid;
 	uintptr_t		local_region;

@@ -307,6 +307,8 @@ int smr_create(const struct fi_provider *prov, const struct smr_attr *attr,
 	for (i = 0; i < smr_max_peers; i++) {
 		smr_peer_data(*smr)[i].id = -1;
 		smr_peer_data(*smr)[i].ifm_status = SMR_IFM_FREE;
+		smr_peer_data(*smr)[i].deferred_cnt = 0;
+		smr_peer_data(*smr)[i].deferred_full = 0;
 		smr_peer_data(*smr)[i].name_sent = 0;
 		smr_peer_data(*smr)[i].xpmem.avail = false;
 	}

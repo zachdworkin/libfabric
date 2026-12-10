@@ -654,6 +654,16 @@ static int smr_ep_close(struct fid *fid)
 		ofi_buf_free(pend);
 	}
 
+	while (!dlist_empty(&ep->deferred_list)) {
+		struct smr_deferred *deferred;
+
+		dlist_pop_front(&ep->deferred_list, struct smr_deferred,
+				deferred, entry);
+		if (deferred->rx_entry)
+			ep->srx->owner_ops->free_entry(deferred->rx_entry);
+		ofi_buf_free(deferred);
+	}
+
 	while (!dlist_empty(&ep->unexp_cmd_list)) {
 		dlist_pop_front(&ep->unexp_cmd_list, struct smr_cmd_ctx,
 				cmd_ctx, entry);
@@ -681,6 +691,8 @@ static int smr_ep_close(struct fid *fid)
 
 	if (ep->pend_pool)
 		ofi_bufpool_destroy(ep->pend_pool);
+	if (ep->defer_pool)
+		ofi_bufpool_destroy(ep->defer_pool);
 
 	free(ep->peer_state);
 	free((void *)ep->name);
@@ -1008,8 +1020,15 @@ static int smr_create_pools(struct smr_ep *ep, struct fi_info *info)
 	if (ret)
 		goto free1;
 
+	ret = ofi_bufpool_create(&ep->defer_pool, sizeof(struct smr_deferred),
+				 16, 0, 16, OFI_BUFPOOL_NO_TRACK);
+	if (ret)
+		goto free0;
+
 	return FI_SUCCESS;
 
+free0:
+	ofi_bufpool_destroy(ep->pend_pool);
 free1:
 	ofi_bufpool_destroy(ep->unexp_buf_pool);
 free2:
@@ -1065,6 +1084,10 @@ int smr_endpoint(struct fid_domain *domain, struct fi_info *info,
 	if (ret)
 		goto ep;
 
+	dlist_init(&ep->deferred_list);
+	ep->peer_deferral_limit = smr_env.peer_deferral_limit ?
+				  smr_env.peer_deferral_limit :
+				  info->rx_attr->size;
 	dlist_init(&ep->ifm_list);
 	dlist_init(&ep->unexp_cmd_list);
 	dlist_init(&ep->async_cpy_list);

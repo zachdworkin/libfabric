@@ -196,6 +196,17 @@ The *shm* provider checks for the following environment variables:
     complete with -FI_ECONNRESET. The check runs only while a message is in
     flight. A value of 0 selects the default.
     Default: 1024
+*FI_SHM_PEER_DEFERRAL_LIMIT*
+ :  Number of commands from a single peer that shm holds back while an
+    in-flight message from that peer is still being transferred, so that
+    completions stay in the order the messages were sent. When a peer has this
+    many commands held back, new sends from it to this endpoint fail with
+    -FI_EAGAIN until the transfer finishes and the held commands are
+    processed. The limit is soft: commands the peer had already posted when it
+    was reached are still accepted, so the most that can be held for a peer is
+    the limit plus the rx queue depth. The limit applies to each peer
+    separately. A value of 0 selects the default.
+    Default: the rx size (FI_SHM_RX_SIZE)
 
 # SEE ALSO
 
