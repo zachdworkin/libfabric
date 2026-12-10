@@ -699,6 +699,11 @@ static void smr_ifm_scan(struct smr_ep *ep)
 	memset(ep->peer_state, SMR_PEER_UNKNOWN, smr_max_peers);
 }
 
+static ssize_t smr_start_fill(struct smr_ep *ep, struct smr_cmd *cmd,
+			      struct fi_peer_rx_entry *rx_entry,
+			      struct ofi_mr **mr, struct iovec *iov,
+			      size_t iov_count);
+
 static ssize_t smr_start_rx_ifm(struct smr_ep *ep, struct smr_cmd *cmd,
 			     struct fi_peer_rx_entry *rx_entry,
 			     struct ofi_mr **mr, struct iovec *iov,
@@ -744,6 +749,9 @@ static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 				struct ofi_mr **mr, struct iovec *iov,
 				size_t iov_count)
 {
+	if (!cmd->data.buf_batch_size)
+		return smr_start_fill(ep, cmd, rx_entry, mr, iov, iov_count);
+
 	return smr_start_rx_ifm(ep, cmd, rx_entry, mr, iov, iov_count, true);
 }
 
@@ -792,6 +800,7 @@ static ssize_t smr_start_fill(struct smr_ep *ep, struct smr_cmd *cmd,
 		return -FI_ENOMEM;
 
 	cmd->hdr.proto = smr_proto_sar;
+	smr_eager_set(cmd, SMR_IFM_READY);
 	return smr_start_rx_ifm(ep, cmd, rx_entry, mr, iov, iov_count,
 			     cmd->hdr.op == ofi_op_read_req);
 }
@@ -1574,9 +1583,25 @@ static int smr_unexp_sar(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 {
 	struct fi_peer_rx_entry *rx_entry = cmd_ctx->rx_entry;
 	struct smr_pend_entry *sar_entry;
-	int ret;
+	bool rendezvous = !cmd->data.buf_batch_size;
+	int ret = FI_SUCCESS;
 
 	cmd->hdr.smr_flags |= SMR_BUFFER_RECV;
+
+	if (rendezvous) {
+		cmd->data.buf_batch_size = smr_get_fill_ifbs(
+				ep->region, cmd->hdr.rx_id,
+				MIN(ep->region->max_ifb_per_peer,
+				    (cmd->hdr.size + SMR_IFB_SIZE - 1) /
+				    SMR_IFB_SIZE), cmd->data.ifb);
+		if (!cmd->data.buf_batch_size) {
+			ofi_buf_free(cmd_ctx);
+			ret = -FI_ENOMEM;
+			cmd->hdr.smr_flags |= SMR_OP_ERROR;
+			goto out;
+		}
+		smr_eager_set(cmd, SMR_IFM_READY);
+	}
 
 	cmd_ctx->cmd = &cmd_ctx->cmd_cpy;
 	memcpy(&cmd_ctx->cmd_cpy, cmd,
@@ -1595,6 +1620,9 @@ static int smr_unexp_sar(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 	smr_init_rx_pend(sar_entry, cmd, rx_entry, NULL, NULL, 0);
 	smr_ifm_start(ep, sar_entry);
 	cmd_ctx->pend = sar_entry;
+
+	if (rendezvous)
+		goto out;
 
 	ret = smr_buffer_sar(ep, sar_entry,
 				sar_entry->rx_entry->peer_context);

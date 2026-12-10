@@ -334,6 +334,12 @@ ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 	return FI_SUCCESS;
 }
 
+static bool smr_ifm_idle(struct smr_region *peer_smr, int64_t rx_id)
+{
+	return __atomic_load_n(&smr_peer_data(peer_smr)[rx_id].ifm_status,
+			       __ATOMIC_ACQUIRE) == SMR_IFM_FREE;
+}
+
 static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 			  struct ofi_mr **mr, const struct iovec *iov,
 			  size_t count, size_t total_len,
@@ -345,29 +351,33 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 	if (peer_smr->max_ifb_per_peer == 0)
 		return -FI_EAGAIN;
 
+	cmd->hdr.proto = smr_proto_sar;
+	cmd->hdr.size = total_len;
+	cmd->data.buf_batch_size = 0;
+	smr_eager_set(cmd, 0);
+
+	if (cmd->hdr.op == ofi_op_read_req ||
+	    !smr_ifm_idle(peer_smr, cmd->hdr.rx_id))
+		return FI_SUCCESS;
+
 	cmd->data.buf_batch_size = smr_get_eager_ifbs(
 			peer_smr, cmd->hdr.rx_id,
 			MIN(peer_smr->max_ifb_per_peer,
 			    (total_len + SMR_IFB_SIZE - 1) / SMR_IFB_SIZE),
 			cmd->data.ifb);
 	if (!cmd->data.buf_batch_size)
-		return -FI_EAGAIN;
+		return FI_SUCCESS;
 
-	cmd->hdr.proto = smr_proto_sar;
-	cmd->hdr.size = total_len;
-
-	if (cmd->hdr.op != ofi_op_read_req) {
-		ret = pend->sar_copy_fn(ep, pend);
-		if (ret < 0 && ret != -FI_EBUSY) {
-			for (i = cmd->data.buf_batch_size - 1; i >= 0; i--)
-				smr_return_ifb(peer_smr, cmd->data.ifb[i]);
-			return -FI_EAGAIN;
-		}
-		smr_eager_set(cmd, pend->sar_copy_fn == &smr_copy_sar ?
-				   SMR_IFM_READY : SMR_IFM_BUSY);
-	} else {
-		smr_eager_set(cmd, SMR_IFM_READY);
+	ret = pend->sar_copy_fn(ep, pend);
+	if (ret < 0 && ret != -FI_EBUSY) {
+		for (i = cmd->data.buf_batch_size - 1; i >= 0; i--)
+			smr_return_ifb(peer_smr, cmd->data.ifb[i]);
+		cmd->data.buf_batch_size = 0;
+		pend->bytes_done = 0;
+		return FI_SUCCESS;
 	}
+	smr_eager_set(cmd, pend->sar_copy_fn == &smr_copy_sar ?
+			   SMR_IFM_READY : SMR_IFM_BUSY);
 
 	return FI_SUCCESS;
 }
