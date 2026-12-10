@@ -96,9 +96,6 @@ static ssize_t smr_generic_sendmsg(struct smr_ep *ep, const struct iovec *iov,
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status)
-		goto unlock;
-
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;
@@ -221,11 +218,6 @@ static ssize_t smr_generic_inject(struct fid_ep *ep_fid, const void *buf,
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status) {
-		ret = -FI_EAGAIN;
-		goto unlock;
-	}
-
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;

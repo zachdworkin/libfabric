@@ -335,8 +335,7 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 {
 	int i, ret;
 
-	if (peer_smr->max_ifb_per_peer == 0 ||
-	    smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status)
+	if (peer_smr->max_ifb_per_peer == 0)
 		return -FI_EAGAIN;
 
 	cmd->data.buf_batch_size = smr_get_ifbs(
@@ -357,12 +356,10 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 				smr_return_ifb(peer_smr, cmd->data.ifb[i]);
 			return -FI_EAGAIN;
 		}
-		smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status =
-			      pend->sar_copy_fn == &smr_copy_sar ?
-			      SMR_SAR_READY : SMR_SAR_BUSY;
+		smr_eager_set(cmd, pend->sar_copy_fn == &smr_copy_sar ?
+				   SMR_IFM_READY : SMR_IFM_BUSY);
 	} else {
-		smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status =
-								SMR_SAR_READY;
+		smr_eager_set(cmd, SMR_IFM_READY);
 	}
 
 	return FI_SUCCESS;

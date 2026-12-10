@@ -94,7 +94,7 @@ enum {
  * 	op		type of op (ex. ofi_op_msg, defined in ofi_proto.h)
  * 	proto		smr protocol (ex. smr_proto_inline, defined above)
  * 	smr_flags	operation flags (ex. SMR_REMOTE_CQ_DATA, defined above)
- * 	resv		reserved
+ * 	eager_state	state of the first batch of an in-flight message
  * 	tx_id		local shm_id of peer sending msg (unused by target)
  *	rx_id		remote shm_id of peer sending msg (unused by source)
  * 	size		size of data transfer
@@ -117,7 +117,7 @@ struct smr_cmd_hdr {
 	uint8_t			op;
 	uint8_t			proto;
 	uint8_t			smr_flags;
-	uint8_t			resv[1];
+	uint8_t			eager_state;
 	int16_t			rx_id;
 	int16_t			tx_id;
 	uint64_t		size;
@@ -194,15 +194,16 @@ static_assert(sizeof(struct smr_cmd) == SMR_CMD_SIZE,
 #define SMR_NAME_MAX	256
 #define SMR_PATH_MAX	(SMR_NAME_MAX + sizeof(SMR_DIR))
 
-enum smr_sar_status {
-	SMR_SAR_FREE = 0,
-	SMR_SAR_BUSY,
-	SMR_SAR_READY,
+enum smr_ifm_status {
+	SMR_IFM_FREE = 0,
+	SMR_IFM_ACTIVE,
+	SMR_IFM_BUSY,
+	SMR_IFM_READY,
 };
 
 struct smr_peer_data {
 	int64_t			id;
-	uint32_t		sar_status;
+	uint32_t		ifm_status;
 	uint16_t		name_sent;
 	uint16_t		ipc_valid;
 	uintptr_t		local_region;

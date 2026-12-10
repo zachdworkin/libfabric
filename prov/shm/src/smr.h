@@ -55,6 +55,8 @@ struct smr_ep {
 	struct dlist_entry	ifm_list;
 	unsigned int		ifm_scan;
 	uint8_t			*peer_state;
+	struct smr_cmd		*held_ce;
+	int64_t			held_pos;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
 	size_t			min_multi_recv_size;
@@ -84,6 +86,38 @@ struct smr_av {
 static inline struct smr_region *smr_peer_region(struct smr_ep *ep, int i)
 {
 	return ep->map->peers[i].region;
+}
+
+static inline uint32_t smr_ifm_get(struct smr_ep *ep, int16_t peer)
+{
+	return __atomic_load_n(&smr_peer_data(ep->region)[peer].ifm_status,
+			       __ATOMIC_ACQUIRE);
+}
+
+static inline void smr_ifm_set(struct smr_ep *ep, int16_t peer,
+			       uint32_t status)
+{
+	__atomic_store_n(&smr_peer_data(ep->region)[peer].ifm_status, status,
+			 __ATOMIC_RELEASE);
+}
+
+static inline void smr_ifm_signal(struct smr_ep *ep, struct smr_cmd *cmd,
+				  uint32_t status)
+{
+	struct smr_region *peer_smr = smr_peer_region(ep, cmd->hdr.tx_id);
+
+	__atomic_store_n(&smr_peer_data(peer_smr)[cmd->hdr.rx_id].ifm_status,
+			 status, __ATOMIC_RELEASE);
+}
+
+static inline uint8_t smr_eager_get(struct smr_cmd *cmd)
+{
+	return __atomic_load_n(&cmd->hdr.eager_state, __ATOMIC_ACQUIRE);
+}
+
+static inline void smr_eager_set(struct smr_cmd *cmd, uint8_t state)
+{
+	__atomic_store_n(&cmd->hdr.eager_state, state, __ATOMIC_RELEASE);
 }
 
 void smr_map_add(struct smr_map *map, const char *name, int64_t *id);
@@ -352,6 +386,8 @@ static inline void smr_ifm_unlink(struct smr_pend_entry *pend)
 {
 	dlist_remove_init(&pend->ifm_entry);
 }
+
+void smr_ifm_finish(struct smr_ep *ep, struct smr_pend_entry *pend);
 
 int smr_unexp_start(struct fi_peer_rx_entry *rx_entry);
 

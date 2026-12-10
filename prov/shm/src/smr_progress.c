@@ -82,7 +82,6 @@ void smr_free_ifbs(struct smr_ep *ep, struct smr_cmd *cmd,
 
 	for (i = cmd->data.buf_batch_size - 1; i >= 0; i--)
 		smr_return_ifb(peer_smr, cmd->data.ifb[i]);
-	smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status = SMR_SAR_FREE;
 }
 
 static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
@@ -136,9 +135,7 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 				smr_free_ifbs(ep, cmd, pend);
 				return FI_SUCCESS;
 			}
-			smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status =
-							SMR_SAR_READY;
-			smr_try_send_cmd(ep, cmd);
+			smr_ifm_signal(ep, cmd, SMR_IFM_READY);
 			return -FI_EAGAIN;
 		}
 
@@ -151,9 +148,7 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 		if (ret && ret != -FI_EBUSY)
 			return ret;
 
-		smr_peer_data(ep->region)[cmd->hdr.tx_id].sar_status = ret ?
-						SMR_SAR_BUSY : SMR_SAR_READY;
-		smr_try_send_cmd(ep, cmd);
+		smr_ifm_signal(ep, cmd, ret ? SMR_IFM_BUSY : SMR_IFM_READY);
 		return -FI_EAGAIN;
 	case smr_proto_inject:
 		assert(pend);
@@ -325,17 +320,14 @@ static ssize_t smr_progress_iov(struct smr_ep *ep, struct smr_cmd *cmd,
 static int smr_buffer_sar(struct smr_ep *ep, struct smr_pend_entry *sar_entry,
 			  struct smr_cmd_ctx *cmd_ctx)
 {
-	struct smr_region *peer_smr;
 	struct smr_ifb *ifb;
 	struct smr_unexp_buf *buf;
 	struct smr_cmd *cmd = cmd_ctx->cmd;
 	size_t bytes;
 	int next_buf = 0;
 
-	peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
-
-	if (smr_peer_data(peer_smr)[cmd->hdr.tx_id].sar_status !=
-	    SMR_SAR_READY)
+	if (!sar_entry->bytes_done &&
+	    smr_eager_get(sar_entry->cmd) != SMR_IFM_READY)
 		return -FI_EAGAIN;
 
 	while (next_buf < cmd->data.buf_batch_size &&
@@ -358,6 +350,9 @@ static int smr_buffer_sar(struct smr_ep *ep, struct smr_pend_entry *sar_entry,
 		sar_entry->bytes_done += bytes;
 		next_buf++;
 	}
+
+	if (sar_entry->bytes_done == cmd->hdr.size)
+		smr_ifm_finish(ep, sar_entry);
 	return FI_SUCCESS;
 }
 
@@ -420,7 +415,7 @@ static int smr_progress_pending_sar(struct smr_ep *ep, struct smr_cmd *cmd)
 		if (pend->rx_entry)
 			ep->srx->owner_ops->free_entry(pend->rx_entry);
 
-		smr_ifm_unlink(pend);
+		smr_ifm_finish(ep, pend);
 		ofi_buf_free(pend);
 	}
 
@@ -474,6 +469,18 @@ static void smr_init_rx_pend(struct smr_pend_entry *pend, struct smr_cmd *cmd,
 	pend->rx_entry = rx_entry;
 }
 
+void smr_ifm_finish(struct smr_ep *ep, struct smr_pend_entry *pend)
+{
+	smr_ifm_unlink(pend);
+	smr_ifm_set(ep, pend->ifm_peer, SMR_IFM_FREE);
+}
+
+static void smr_ifm_start(struct smr_ep *ep, struct smr_pend_entry *pend)
+{
+	smr_ifm_link(ep, pend);
+	smr_ifm_set(ep, pend->ifm_peer, SMR_IFM_ACTIVE);
+}
+
 static bool smr_peer_dead(struct smr_ep *ep, int16_t id)
 {
 	struct smr_peer *peer = &ep->map->peers[id];
@@ -510,7 +517,7 @@ static void smr_ifm_abort_dead(struct smr_ep *ep)
 	struct smr_cmd_ctx *cmd_ctx;
 	struct smr_pend_entry *pend, *async;
 	struct dlist_entry *tmp, *async_tmp;
-	int ret;
+	int i, ret;
 
 	dlist_foreach_container_safe(&ep->ifm_list, struct smr_pend_entry,
 				     pend, ifm_entry, tmp) {
@@ -547,6 +554,10 @@ static void smr_ifm_abort_dead(struct smr_ep *ep)
 		ofi_buf_free(pend);
 	}
 
+	for (i = 0; i < smr_max_peers; i++) {
+		if (ep->peer_state[i] == SMR_PEER_DEAD)
+			smr_ifm_set(ep, i, SMR_IFM_FREE);
+	}
 	ret = smr_reclaim_ifbs(ep->region, ep->peer_state);
 	if (ret) {
 		FI_INFO(&smr_prov, FI_LOG_EP_CTRL,
@@ -614,8 +625,11 @@ static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 		cmd->hdr.rx_ctx = 0;
 		ofi_buf_free(pend);
 		ret = FI_SUCCESS;
+	} else if (ret && ret != -FI_EBUSY && ret != -FI_EAGAIN) {
+		cmd->hdr.rx_ctx = 0;
+		ofi_buf_free(pend);
 	} else {
-		smr_ifm_link(ep, pend);
+		smr_ifm_start(ep, pend);
 	}
 
 	return ret;
@@ -941,8 +955,11 @@ static int smr_progress_sar_atomic(struct smr_ep *ep, struct smr_cmd *cmd,
 		cmd->hdr.rx_ctx = 0;
 		ofi_buf_free(pend);
 		ret = FI_SUCCESS;
+	} else if (ret && ret != -FI_EBUSY && ret != -FI_EAGAIN) {
+		cmd->hdr.rx_ctx = 0;
+		ofi_buf_free(pend);
 	} else {
-		smr_ifm_link(ep, pend);
+		smr_ifm_start(ep, pend);
 	}
 
 	return (int) ret;
@@ -1266,7 +1283,7 @@ static int smr_unexp_sar(struct smr_ep *ep, struct smr_cmd_ctx *cmd_ctx,
 	cmd->hdr.rx_ctx = (uintptr_t) sar_entry;
 
 	smr_init_rx_pend(sar_entry, cmd, rx_entry, NULL, NULL, 0);
-	smr_ifm_link(ep, sar_entry);
+	smr_ifm_start(ep, sar_entry);
 	cmd_ctx->pend = sar_entry;
 
 	ret = smr_buffer_sar(ep, sar_entry,
@@ -1608,19 +1625,50 @@ out:
 	return err;
 }
 
+static void smr_ifm_poll(struct smr_ep *ep)
+{
+	struct smr_pend_entry *pend;
+	struct dlist_entry *tmp;
+
+	dlist_foreach_container_safe(&ep->ifm_list, struct smr_pend_entry,
+				     pend, ifm_entry, tmp) {
+		if (smr_ifm_get(ep, pend->ifm_peer) != SMR_IFM_READY)
+			continue;
+
+		smr_ifm_set(ep, pend->ifm_peer, SMR_IFM_ACTIVE);
+		smr_progress_pending_sar(ep, pend->cmd);
+	}
+}
+
 static void smr_progress_cmd(struct smr_ep *ep)
 {
 	struct smr_cmd *ce, *cmd;
 	int ret = 0;
 	int64_t pos;
 
+	smr_ifm_poll(ep);
+
 	while (1) {
-		ret = smr_cmd_queue_head(smr_cmd_queue(ep->region), &ce, &pos);
-		if (ret == -FI_ENOENT)
-			break;
+		if (ep->held_ce) {
+			ce = ep->held_ce;
+			pos = ep->held_pos;
+		} else {
+			ret = smr_cmd_queue_head(smr_cmd_queue(ep->region),
+						 &ce, &pos);
+			if (ret == -FI_ENOENT)
+				break;
+		}
 
 		cmd = (ce->hdr.smr_flags & SMR_RETURN_CMD) ?
 		      (struct smr_cmd *) ce->hdr.entry : ce;
+		if (cmd->hdr.op < SMR_OP_MAX &&
+		    smr_ifm_get(ep, cmd->hdr.rx_id) != SMR_IFM_FREE) {
+			ep->held_ce = ce;
+			ep->held_pos = pos;
+			break;
+		}
+		ep->held_ce = NULL;
+
 		switch (cmd->hdr.op) {
 		case ofi_op_msg:
 		case ofi_op_tagged:

@@ -296,8 +296,7 @@ static int smr_do_atomic_sar(
 	struct smr_pend_entry *pend;
 	ssize_t ret;
 
-	if (smr_peer_data(ep->region)[tx_id].sar_status ||
-	    smr_get_ifbs(peer_smr, rx_id, 1, cmd->data.ifb) != 1)
+	if (smr_get_ifbs(peer_smr, rx_id, 1, cmd->data.ifb) != 1)
 		return -FI_EAGAIN;
 
 	pend = ofi_buf_alloc(ep->pend_pool);
@@ -340,7 +339,7 @@ static int smr_do_atomic_sar(
 		return (int) ret;
 	}
 
-	smr_peer_data(ep->region)[tx_id].sar_status = SMR_SAR_READY;
+	smr_eager_set(cmd, SMR_IFM_READY);
 	return FI_SUCCESS;
 }
 
@@ -426,11 +425,6 @@ static ssize_t smr_generic_atomic(
 	peer_smr = smr_peer_region(ep, tx_id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[tx_id].sar_status) {
-		ret = -FI_EAGAIN;
-		goto unlock;
-	}
-
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;
@@ -632,11 +626,6 @@ static ssize_t smr_atomic_inject(
 	peer_smr = smr_peer_region(ep, id);
 
 	ofi_genlock_lock(&ep->util_ep.lock);
-	if (smr_peer_data(ep->region)[id].sar_status) {
-		ret = -FI_EAGAIN;
-		goto unlock;
-	}
-
 	ret = smr_cmd_queue_next(smr_cmd_queue(peer_smr), &ce, &pos);
 	if (ret == -FI_ENOENT) {
 		ret = -FI_EAGAIN;

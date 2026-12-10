@@ -510,7 +510,6 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 {
 	struct smr_dsa_context *dsa_ctx = ep->dsa_context;
 	struct dsa_cmd_context *cmd_ctx;
-	struct smr_region *peer_smr;
 	struct smr_region *ifb_smr;
 	struct smr_ifb *smr_sar_buf;
 	size_t remaining_sar_size, remaining_iov_size, iov_len, iov_index = 0;
@@ -521,12 +520,9 @@ ssize_t smr_dsa_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
 
 	assert(smr_env.use_dsa_sar);
 
-	if (pend->type == SMR_RX_ENTRY) {
-		peer_smr = smr_peer_region(ep, pend->cmd->hdr.rx_id);
-		if (smr_peer_data(peer_smr)[pend->cmd->hdr.tx_id].sar_status !=
-		    SMR_SAR_READY)
-			return -FI_EAGAIN;
-	}
+	if (pend->type == SMR_RX_ENTRY && !pend->bytes_done &&
+	    smr_eager_get(pend->cmd) != SMR_IFM_READY)
+		return -FI_EAGAIN;
 	cmd_ctx = dsa_alloc_cmd(ep->dsa_context);
 	if (!cmd_ctx)
 		return -FI_ENOMEM;
@@ -630,28 +626,24 @@ static void dsa_complete_tx_work(struct smr_ep *ep, struct smr_pend_entry *pend)
 {
 	int ret;
 
-	if (pend->cmd->hdr.op == ofi_op_read_req) {
-		if (pend->bytes_done == pend->cmd->hdr.size) {
-			ret = smr_complete_tx(ep, pend->comp_ctx, pend->cmd->hdr.op,
-					pend->comp_flags);
-			if (ret)
-				FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
-					"unable to process tx completion\n");
+	if (pend->cmd->hdr.op == ofi_op_read_req &&
+	    pend->bytes_done == pend->cmd->hdr.size) {
+		ret = smr_complete_tx(ep, pend->comp_ctx, pend->cmd->hdr.op,
+				      pend->comp_flags);
+		if (ret)
+			FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+				"unable to process tx completion\n");
 
-			smr_free_ifbs(ep, pend->cmd, pend);
-
-			smr_peer_data(ep->region)[pend->cmd->hdr.tx_id].sar_status =
-								SMR_SAR_FREE;
-			smr_freestack_push(smr_cmd_stack(ep->region), pend->cmd);
-			ofi_buf_free(pend);
-			return;
-		} else {
-			smr_try_send_cmd(ep, pend->cmd);
-		}
+		smr_free_ifbs(ep, pend->cmd, pend);
+		smr_freestack_push(smr_cmd_stack(ep->region), pend->cmd);
+		ofi_buf_free(pend);
+		return;
 	}
 
-	smr_peer_data(ep->region)[pend->cmd->hdr.tx_id].sar_status =
-							SMR_SAR_READY;
+	if (smr_eager_get(pend->cmd) == SMR_IFM_BUSY)
+		smr_eager_set(pend->cmd, SMR_IFM_READY);
+	else
+		smr_ifm_signal(ep, pend->cmd, SMR_IFM_READY);
 }
 
 static void dsa_complete_rx_work(struct smr_ep *ep, struct smr_pend_entry *pend)
@@ -669,7 +661,7 @@ static void dsa_complete_rx_work(struct smr_ep *ep, struct smr_pend_entry *pend)
 				"unable to process rx completion\n");
 		}
 		pend->cmd->hdr.rx_ctx = 0;
-		smr_ifm_unlink(pend);
+		smr_ifm_finish(ep, pend);
 		if (pend->rx_entry)
 			ep->srx->owner_ops->free_entry(pend->rx_entry);
 	}
