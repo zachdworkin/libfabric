@@ -296,7 +296,7 @@ static int smr_do_atomic_sar(
 	struct smr_pend_entry *pend;
 	ssize_t ret;
 
-	if (smr_get_ifbs(peer_smr, rx_id, 1, cmd->data.ifb) != 1)
+	if (smr_get_eager_ifbs(peer_smr, rx_id, 1, cmd->data.ifb) != 1)
 		return -FI_EAGAIN;
 
 	pend = ofi_buf_alloc(ep->pend_pool);

@@ -84,6 +84,63 @@ void smr_free_ifbs(struct smr_ep *ep, struct smr_cmd *cmd,
 		smr_return_ifb(peer_smr, cmd->data.ifb[i]);
 }
 
+static int smr_ipc_copy_tx(struct smr_ep *ep, struct smr_cmd *cmd,
+			   struct smr_pend_entry *pend)
+{
+	struct smr_domain *domain;
+	struct ofi_mr_entry *mr_entry;
+	enum fi_hmem_iface iface = cmd->data.ipc_info.iface;
+	uint64_t device = cmd->data.ipc_info.device;
+	ssize_t ret;
+	void *ptr;
+
+	domain = container_of(ep->util_ep.domain, struct smr_domain,
+			      util_domain);
+
+	if (!domain->ipc_cache) {
+		ret = -FI_ENOSYS;
+		goto out;
+	}
+
+	if (iface == FI_HMEM_ZE)
+		ze_set_pid_fd((void **) &cmd->data.ipc_info.ipc_handle,
+			      ep->map->peers[cmd->hdr.tx_id].pid_fd);
+
+	ret = ofi_ipc_cache_search(domain->ipc_cache, cmd->hdr.tx_id,
+				   &cmd->data.ipc_info, &mr_entry);
+	if (ret)
+		goto out;
+
+	ptr = (char *) (uintptr_t) mr_entry->info.mapped_addr +
+	      (uintptr_t) cmd->data.ipc_info.offset;
+
+	if (cmd->hdr.op == ofi_op_read_req) {
+		ret = ofi_copy_to_hmem_iov(iface, device, pend->iov,
+					   pend->iov_count, 0, ptr,
+					   cmd->hdr.size);
+	} else {
+		ret = ofi_copy_from_hmem_iov(ptr, cmd->hdr.size, iface, device,
+					     pend->iov, pend->iov_count, 0);
+	}
+
+	if (ret == cmd->hdr.size)
+		ret = FI_SUCCESS;
+	else if (ret >= 0)
+		ret = -FI_ETRUNC;
+	ofi_mr_cache_delete(domain->ipc_cache, mr_entry);
+out:
+	if (ret) {
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"IPC copy to receiver failed with code %d\n",
+			(int) -ret);
+		cmd->hdr.smr_flags |= SMR_OP_ERROR;
+	}
+
+	pend->bytes_done = cmd->hdr.size;
+	smr_ifm_signal(ep, cmd, SMR_IFM_READY);
+	return -FI_EAGAIN;
+}
+
 static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 				     struct smr_pend_entry *pend)
 {
@@ -108,6 +165,9 @@ static int smr_progress_return_entry(struct smr_ep *ep, struct smr_cmd *cmd,
 		}
 		break;
 	case smr_proto_iov:
+		if ((cmd->hdr.smr_flags & SMR_RX_EXPORT_IPC) &&
+		    pend->bytes_done != cmd->hdr.size)
+			return smr_ipc_copy_tx(ep, cmd, pend);
 		break;
 	case smr_proto_ipc:
 		assert(pend->mr[0]);
@@ -293,6 +353,14 @@ static ssize_t smr_progress_inject(struct smr_ep *ep, struct smr_cmd *cmd,
 	return ret;
 }
 
+static void smr_ifm_start(struct smr_ep *ep, struct smr_pend_entry *pend);
+static ssize_t smr_progress_iov_hmem(struct smr_ep *ep, struct smr_cmd *cmd,
+				     struct fi_peer_rx_entry *rx_entry,
+				     struct ofi_mr **mr, struct iovec *iov,
+				     size_t iov_count);
+static bool smr_rx_all_host(struct ofi_mr **mr, struct iovec *iov,
+			    size_t iov_count, size_t size);
+
 static ssize_t smr_progress_iov(struct smr_ep *ep, struct smr_cmd *cmd,
 				struct fi_peer_rx_entry *rx_entry,
 				struct ofi_mr **mr, struct iovec *iov,
@@ -301,6 +369,10 @@ static ssize_t smr_progress_iov(struct smr_ep *ep, struct smr_cmd *cmd,
 	struct smr_region *peer_smr;
 	struct ofi_xpmem_client *xpmem;
 	int ret;
+
+	if (!smr_rx_all_host(mr, iov, iov_count, cmd->hdr.size))
+		return smr_progress_iov_hmem(ep, cmd, rx_entry, mr, iov,
+					     iov_count);
 
 	peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
 
@@ -424,9 +496,40 @@ out:
 	return ret;
 }
 
+static int smr_progress_pending_iov(struct smr_ep *ep, struct smr_cmd *cmd)
+{
+	struct smr_pend_entry *pend;
+	int ret;
+
+	pend = (struct smr_pend_entry *) cmd->hdr.rx_ctx;
+	if (cmd->hdr.smr_flags & SMR_OP_ERROR) {
+		ret = smr_write_err_comp(ep->util_ep.rx_cq, pend->comp_ctx,
+					 pend->comp_flags, cmd->hdr.tag,
+					 -FI_EIO);
+	} else {
+		ret = smr_complete_rx(ep, pend->comp_ctx, cmd->hdr.op,
+				      pend->comp_flags, cmd->hdr.size,
+				      pend->iov[0].iov_base, cmd->hdr.rx_id,
+				      cmd->hdr.tag, cmd->hdr.cq_data);
+	}
+	if (ret) {
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"unable to process rx completion\n");
+	}
+	if (pend->rx_entry)
+		ep->srx->owner_ops->free_entry(pend->rx_entry);
+
+	smr_ifm_finish(ep, pend);
+	ofi_buf_free(pend);
+	smr_return_cmd(ep, cmd);
+	return ret;
+}
+
 static int smr_progress_pending(struct smr_ep *ep, struct smr_cmd *cmd)
 {
 	switch (cmd->hdr.proto) {
+	case smr_proto_iov:
+		return smr_progress_pending_iov(ep, cmd);
 	case smr_proto_sar:
 		return smr_progress_pending_sar(ep, cmd);
 	default:
@@ -596,10 +699,10 @@ static void smr_ifm_scan(struct smr_ep *ep)
 	memset(ep->peer_state, SMR_PEER_UNKNOWN, smr_max_peers);
 }
 
-static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
-				struct fi_peer_rx_entry *rx_entry,
-				struct ofi_mr **mr, struct iovec *iov,
-				size_t iov_count)
+static ssize_t smr_start_rx_ifm(struct smr_ep *ep, struct smr_cmd *cmd,
+			     struct fi_peer_rx_entry *rx_entry,
+			     struct ofi_mr **mr, struct iovec *iov,
+			     size_t iov_count, bool copy_first)
 {
 	struct smr_pend_entry *pend = NULL;
 	struct iovec sar_iov[SMR_IOV_LIMIT];
@@ -619,7 +722,8 @@ static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 	else
 		pend->sar_copy_fn = &smr_copy_sar;
 
-	ret = smr_try_copy_rx_sar(ep, pend);
+	if (copy_first)
+		ret = smr_try_copy_rx_sar(ep, pend);
 
 	if (pend->bytes_done == cmd->hdr.size) {
 		cmd->hdr.rx_ctx = 0;
@@ -632,6 +736,210 @@ static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 		smr_ifm_start(ep, pend);
 	}
 
+	return ret;
+}
+
+static ssize_t smr_progress_sar(struct smr_ep *ep, struct smr_cmd *cmd,
+				struct fi_peer_rx_entry *rx_entry,
+				struct ofi_mr **mr, struct iovec *iov,
+				size_t iov_count)
+{
+	return smr_start_rx_ifm(ep, cmd, rx_entry, mr, iov, iov_count, true);
+}
+
+static bool smr_is_rma_op(uint32_t op)
+{
+	return op == ofi_op_write || op == ofi_op_read_req;
+}
+
+static bool smr_rx_all_host(struct ofi_mr **mr, struct iovec *iov,
+			    size_t iov_count, size_t size)
+{
+	size_t i, len = 0;
+
+	if (!mr)
+		return true;
+
+	for (i = 0; i < iov_count && len < size; i++) {
+		if (mr[i] && mr[i]->iface != FI_HMEM_SYSTEM)
+			return false;
+		len += iov[i].iov_len;
+	}
+	return true;
+}
+
+static bool smr_rx_ipc_usable(struct smr_ep *ep, struct smr_cmd *cmd,
+			      struct ofi_mr *mr, size_t iov_count)
+{
+	return iov_count == 1 && mr && ofi_hmem_is_ipc_enabled(mr->iface) &&
+	       (mr->flags & FI_HMEM_DEVICE_ONLY) &&
+	       smr_ipc_valid(ep, smr_peer_region(ep, cmd->hdr.rx_id),
+			     cmd->hdr.rx_id, cmd->hdr.tx_id);
+}
+
+static ssize_t smr_start_fill(struct smr_ep *ep, struct smr_cmd *cmd,
+			      struct fi_peer_rx_entry *rx_entry,
+			      struct ofi_mr **mr, struct iovec *iov,
+			      size_t iov_count)
+{
+	size_t batches = (cmd->hdr.size + SMR_IFB_SIZE - 1) / SMR_IFB_SIZE;
+
+	cmd->data.buf_batch_size = smr_get_fill_ifbs(
+			ep->region, cmd->hdr.rx_id,
+			MIN(ep->region->max_ifb_per_peer, batches),
+			cmd->data.ifb);
+	if (!cmd->data.buf_batch_size)
+		return -FI_ENOMEM;
+
+	cmd->hdr.proto = smr_proto_sar;
+	return smr_start_rx_ifm(ep, cmd, rx_entry, mr, iov, iov_count,
+			     cmd->hdr.op == ofi_op_read_req);
+}
+
+static ssize_t smr_export_rx_ipc(struct smr_ep *ep, struct smr_cmd *cmd,
+				 struct fi_peer_rx_entry *rx_entry,
+				 struct ofi_mr **mr, struct iovec *iov,
+				 size_t iov_count)
+{
+	struct smr_pend_entry *pend;
+	struct iovec dst[SMR_IOV_LIMIT];
+
+	memcpy(dst, iov, sizeof(*iov) * iov_count);
+	(void) ofi_truncate_iov(dst, &iov_count, cmd->hdr.size);
+	if (ofi_total_iov_len(dst, iov_count) < cmd->hdr.size)
+		return -FI_ETRUNC;
+
+	if (!smr_rx_ipc_usable(ep, cmd, mr[0], iov_count) ||
+	    smr_export_ipc(cmd, dst[0].iov_base, cmd->hdr.size, mr[0]->iface,
+			   mr[0]->device))
+		return smr_start_fill(ep, cmd, rx_entry, mr, dst, iov_count);
+
+	pend = ofi_buf_alloc(ep->pend_pool);
+	if (!pend)
+		return -FI_ENOMEM;
+
+	smr_init_rx_pend(pend, cmd, rx_entry, mr, dst, iov_count);
+	cmd->hdr.rx_ctx = (uintptr_t) pend;
+	cmd->hdr.smr_flags |= SMR_RX_EXPORT_IPC;
+	smr_ifm_start(ep, pend);
+	return FI_SUCCESS;
+}
+
+static int smr_rma_copy_device(struct smr_ep *ep, struct smr_cmd *cmd,
+			       struct ofi_mr *mr, struct iovec *dst,
+			       struct iovec *src, size_t src_count,
+			       char *bounce)
+{
+	struct smr_region *peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
+	struct ofi_xpmem_client *xpmem =
+		&smr_peer_data(ep->region)[cmd->hdr.rx_id].xpmem;
+	bool to_peer = cmd->hdr.op == ofi_op_read_req;
+	struct iovec chunk_src[SMR_IOV_LIMIT], host;
+	size_t off, n, chunk_count, idx = 0, src_off = 0;
+	ssize_t copied;
+	int ret;
+
+	for (off = 0; off < dst->iov_len; off += n) {
+		n = MIN(dst->iov_len - off, SMR_IFB_SIZE);
+		ret = ofi_copy_iov_desc(chunk_src, NULL, &chunk_count, src,
+					NULL, src_count, &idx, &src_off, n);
+		if (ret)
+			return ret;
+
+		host.iov_base = bounce;
+		host.iov_len = n;
+		if (to_peer) {
+			copied = ofi_copy_from_hmem_iov(bounce, n, mr->iface,
+							mr->device, dst, 1,
+							off);
+			if (copied < 0)
+				return (int) copied;
+			if ((size_t) copied != n)
+				return -FI_ETRUNC;
+		}
+
+		ret = ofi_shm_p2p_copy(xpmem->avail ? FI_SHM_P2P_XPMEM :
+				       FI_SHM_P2P_CMA, &host, 1, chunk_src,
+				       chunk_count, n, peer_smr->pid, to_peer,
+				       xpmem);
+		if (ret)
+			return ret;
+
+		if (!to_peer) {
+			copied = ofi_copy_to_hmem_iov(mr->iface, mr->device,
+						      dst, 1, off, bounce, n);
+			if (copied < 0)
+				return (int) copied;
+			if ((size_t) copied != n)
+				return -FI_ETRUNC;
+		}
+	}
+
+	return FI_SUCCESS;
+}
+
+static ssize_t smr_rma_copy_hmem(struct smr_ep *ep, struct smr_cmd *cmd,
+				 struct ofi_mr **mr, struct iovec *iov,
+				 size_t iov_count)
+{
+	struct smr_region *peer_smr = smr_peer_region(ep, cmd->hdr.rx_id);
+	struct ofi_xpmem_client *xpmem =
+		&smr_peer_data(ep->region)[cmd->hdr.rx_id].xpmem;
+	struct iovec dst[SMR_IOV_LIMIT], src[SMR_IOV_LIMIT];
+	struct smr_unexp_buf *bounce;
+	size_t i, src_count, src_idx = 0, src_off = 0;
+	int ret = FI_SUCCESS;
+
+	memcpy(dst, iov, sizeof(*iov) * iov_count);
+	(void) ofi_truncate_iov(dst, &iov_count, cmd->hdr.size);
+	if (ofi_total_iov_len(dst, iov_count) < cmd->hdr.size)
+		return -FI_ETRUNC;
+
+	bounce = ofi_buf_alloc(ep->unexp_buf_pool);
+	if (!bounce)
+		return -FI_ENOMEM;
+
+	for (i = 0; i < iov_count && !ret; i++) {
+		if (!dst[i].iov_len)
+			continue;
+
+		ret = ofi_copy_iov_desc(src, NULL, &src_count, cmd->data.iov,
+					NULL, cmd->data.iov_count, &src_idx,
+					&src_off, dst[i].iov_len);
+		if (ret)
+			break;
+
+		if (mr && mr[i] && mr[i]->iface != FI_HMEM_SYSTEM)
+			ret = smr_rma_copy_device(ep, cmd, mr[i], &dst[i], src,
+						  src_count, bounce->buf);
+		else
+			ret = ofi_shm_p2p_copy(xpmem->avail ?
+					       FI_SHM_P2P_XPMEM :
+					       FI_SHM_P2P_CMA, &dst[i], 1, src,
+					       src_count, dst[i].iov_len,
+					       peer_smr->pid,
+					       cmd->hdr.op == ofi_op_read_req,
+					       xpmem);
+	}
+
+	ofi_buf_free(bounce);
+	return ret;
+}
+
+static ssize_t smr_progress_iov_hmem(struct smr_ep *ep, struct smr_cmd *cmd,
+				     struct fi_peer_rx_entry *rx_entry,
+				     struct ofi_mr **mr, struct iovec *iov,
+				     size_t iov_count)
+{
+	ssize_t ret;
+
+	if (smr_is_rma_op(cmd->hdr.op))
+		ret = smr_rma_copy_hmem(ep, cmd, mr, iov, iov_count);
+	else
+		ret = smr_export_rx_ipc(ep, cmd, rx_entry, mr, iov,
+					iov_count);
+	if (ret)
+		cmd->hdr.smr_flags |= SMR_OP_ERROR;
 	return ret;
 }
 
@@ -1153,6 +1461,8 @@ static void smr_progress_connreq(struct smr_ep *ep, struct smr_cmd *cmd)
 	assert(ep->map->num_peers > 0);
 	ep->region->max_ifb_per_peer =
 		smr_ifbs_per_peer(ep->map->num_peers);
+	ep->region->ifb_floor =
+		MIN(ep->map->num_peers, SMR_IFB_POOL_SIZE);
 
 	//set last to indicate to peer that setup is complete
 	smr_peer_data(peer_smr)[cmd->hdr.tx_id].id = idx;
@@ -1636,7 +1946,7 @@ static void smr_ifm_poll(struct smr_ep *ep)
 			continue;
 
 		smr_ifm_set(ep, pend->ifm_peer, SMR_IFM_ACTIVE);
-		smr_progress_pending_sar(ep, pend->cmd);
+		smr_progress_pending(ep, pend->cmd);
 	}
 }
 

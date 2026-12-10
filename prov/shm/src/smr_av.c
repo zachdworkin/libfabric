@@ -475,6 +475,9 @@ static int smr_av_insert(struct fid_av *av_fid, const void *addr, size_t count,
         		smr_ep = container_of(util_ep, struct smr_ep, util_ep);
 			smr_ep->region->max_ifb_per_peer =
 				smr_ifbs_per_peer(smr_av->smr_map.num_peers);
+			smr_ep->region->ifb_floor =
+				MIN(smr_av->smr_map.num_peers,
+				    SMR_IFB_POOL_SIZE);
 			smr_ep->srx->owner_ops->foreach_unspec_addr(
 						smr_ep->srx, &smr_get_addr);
 		}
@@ -516,6 +519,9 @@ static int smr_av_remove(struct fid_av *av_fid, fi_addr_t *fi_addr,
 			smr_ep = container_of(util_ep, struct smr_ep, util_ep);
 			smr_ep->region->max_ifb_per_peer =
 				smr_ifbs_per_peer(smr_av->smr_map.num_peers);
+			smr_ep->region->ifb_floor =
+				MIN(smr_av->smr_map.num_peers,
+				    SMR_IFB_POOL_SIZE);
 		}
 		smr_av->used--;
 	}

@@ -78,6 +78,7 @@ extern struct smr_env smr_env;
 #define SMR_BUFFER_RECV		(1 << 1)
 #define SMR_OP_ERROR		(1 << 2)
 #define SMR_RETURN_CMD		(1 << 3)
+#define SMR_RX_EXPORT_IPC	(1 << 4)
 
 enum {
 	smr_proto_inline,	/* inline payload */
@@ -257,7 +258,7 @@ struct smr_region {
 
 			int			pid;
 			uint16_t		max_peers;
-			uint16_t		resv2;
+			uint16_t		ifb_floor;
 
 			uintptr_t		base_addr;
 
@@ -404,6 +405,35 @@ static inline int smr_get_ifbs(struct smr_region *smr, int16_t owner,
 	ofi_spin_lock(&smr->ifb_lock);
 	count = smr_ifb_slotmap_reserve(&smr_ifb_pool(smr)->map, owner,
 					want, index);
+	ofi_spin_unlock(&smr->ifb_lock);
+	return count;
+}
+
+static inline int smr_get_eager_ifbs(struct smr_region *smr, int16_t owner,
+				     int want, int16_t *index)
+{
+	struct smr_ifb_slotmap *map = &smr_ifb_pool(smr)->map;
+	int count;
+
+	ofi_spin_lock(&smr->ifb_lock);
+	count = (int) smr_ifb_slotmap_avail(map) - smr->ifb_floor;
+	count = MAX(0, MIN(want, count));
+	count = smr_ifb_slotmap_reserve(map, owner, count, index);
+	ofi_spin_unlock(&smr->ifb_lock);
+	return count;
+}
+
+static inline int smr_get_fill_ifbs(struct smr_region *smr, int16_t owner,
+				    int want, int16_t *index)
+{
+	struct smr_ifb_slotmap *map = &smr_ifb_pool(smr)->map;
+	int count, avail;
+
+	ofi_spin_lock(&smr->ifb_lock);
+	avail = (int) smr_ifb_slotmap_avail(map);
+	count = avail > 0 ? 1 + MAX(0, MIN(want - 1,
+					   avail - 1 - smr->ifb_floor)) : 0;
+	count = smr_ifb_slotmap_reserve(map, owner, count, index);
 	ofi_spin_unlock(&smr->ifb_lock);
 	return count;
 }

@@ -273,16 +273,13 @@ static void smr_format_iov(struct smr_cmd *cmd, struct smr_pend_entry *pend)
 	memcpy(cmd->data.iov, pend->iov, sizeof(*pend->iov) * pend->iov_count);
 }
 
-static int smr_format_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
-			  struct smr_region *smr,
-			  enum fi_hmem_iface iface, uint64_t device)
+int smr_export_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
+		   enum fi_hmem_iface iface, uint64_t device)
 {
 	int ret;
 	void *base;
 	size_t base_length;
 
-	cmd->hdr.proto = smr_proto_ipc;
-	cmd->hdr.size = len;
 	cmd->data.ipc_info.iface = iface;
 	cmd->data.ipc_info.device = device;
 
@@ -303,6 +300,16 @@ static int smr_format_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
 	cmd->data.ipc_info.offset = (uintptr_t) ptr - (uintptr_t) base;
 
 	return FI_SUCCESS;
+}
+
+static int smr_format_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
+			  struct smr_region *smr,
+			  enum fi_hmem_iface iface, uint64_t device)
+{
+	cmd->hdr.proto = smr_proto_ipc;
+	cmd->hdr.size = len;
+
+	return smr_export_ipc(cmd, ptr, len, iface, device);
 }
 
 ssize_t smr_copy_sar(struct smr_ep *ep, struct smr_pend_entry *pend)
@@ -338,7 +345,7 @@ static int smr_format_sar(struct smr_ep *ep, struct smr_cmd *cmd,
 	if (peer_smr->max_ifb_per_peer == 0)
 		return -FI_EAGAIN;
 
-	cmd->data.buf_batch_size = smr_get_ifbs(
+	cmd->data.buf_batch_size = smr_get_eager_ifbs(
 			peer_smr, cmd->hdr.rx_id,
 			MIN(peer_smr->max_ifb_per_peer,
 			    (total_len + SMR_IFB_SIZE - 1) / SMR_IFB_SIZE),
@@ -395,7 +402,8 @@ int smr_select_proto(void **desc, size_t iov_count, bool vma_avail,
 		*smr_flags |= SMR_RETURN_CMD;
 		if (use_ipc)
 			return smr_proto_ipc;
-		if (vma_avail && FI_HMEM_SYSTEM == iface)
+		if (vma_avail && (!desc || ofi_mr_all_host(
+		    (struct ofi_mr **) desc, iov_count)))
 			return smr_proto_iov;
 		return smr_proto_sar;
 	}
@@ -422,7 +430,9 @@ int smr_select_proto(void **desc, size_t iov_count, bool vma_avail,
 	}
 
 	*smr_flags |= SMR_RETURN_CMD;
-	return vma_avail ? smr_proto_iov: smr_proto_sar;
+	return vma_avail && (!desc || ofi_mr_all_host((struct ofi_mr **) desc,
+	       iov_count)) ?
+	       smr_proto_iov : smr_proto_sar;
 }
 
 static ssize_t smr_do_inline(struct smr_ep *ep, struct smr_region *peer_smr,
@@ -503,6 +513,17 @@ err:
 	return ret;
 }
 
+static void smr_init_tx_sar(struct smr_pend_entry *pend, uint32_t op)
+{
+	pend->sar_dir = op == ofi_op_read_req ?
+			OFI_COPY_BUF_TO_IOV : OFI_COPY_IOV_TO_BUF;
+
+	if (smr_env.use_dsa_sar && ofi_mr_all_host(pend->mr, pend->iov_count))
+		pend->sar_copy_fn = &smr_dsa_copy_sar;
+	else
+		pend->sar_copy_fn = &smr_copy_sar;
+}
+
 static ssize_t smr_do_iov(struct smr_ep *ep, struct smr_region *peer_smr,
 			  int64_t tx_id, int64_t rx_id, uint32_t op,
 			  uint64_t tag, uint64_t data, uint64_t op_flags,
@@ -517,6 +538,8 @@ static ssize_t smr_do_iov(struct smr_ep *ep, struct smr_region *peer_smr,
 
 	cmd->hdr.tx_ctx = (uintptr_t) pend;
 	smr_format_tx_pend(pend, cmd, context, desc, iov, iov_count, op_flags);
+
+	smr_init_tx_sar(pend, op);
 
 	smr_generic_format(cmd, tx_id, rx_id, op, tag, data, smr_flags);
 	smr_format_iov(cmd, pend);
@@ -544,13 +567,7 @@ static ssize_t smr_do_sar(struct smr_ep *ep, struct smr_region *peer_smr,
 	cmd->hdr.tx_ctx = (uintptr_t) pend;
 	smr_format_tx_pend(pend, cmd, context, desc, iov, iov_count, op_flags);
 
-	pend->sar_dir = op == ofi_op_read_req ?
-			OFI_COPY_BUF_TO_IOV : OFI_COPY_IOV_TO_BUF;
-
-	if (smr_env.use_dsa_sar && ofi_mr_all_host(pend->mr, pend->iov_count))
-		pend->sar_copy_fn = &smr_dsa_copy_sar;
-	else
-		pend->sar_copy_fn = &smr_copy_sar;
+	smr_init_tx_sar(pend, op);
 
 	smr_generic_format(cmd, tx_id, rx_id, op, tag, data, smr_flags);
 	ret = smr_format_sar(ep, cmd, desc, iov, iov_count, total_len,
@@ -837,7 +854,7 @@ create_shm:
 				goto create_shm;
 		}
 
-		if (ep->util_ep.caps & FI_HMEM || smr_env.disable_cma) {
+		if (smr_env.disable_cma) {
 			smr_set_vma_cap(&ep->region->peer_vma_caps,
 					FI_SHM_P2P_CMA, false);
 			smr_set_vma_cap(&ep->region->self_vma_caps,

@@ -312,6 +312,8 @@ size_t smr_copy_to_sar(struct smr_ep *ep, struct smr_region *smr,
 		       struct smr_pend_entry *pend);
 size_t smr_copy_from_sar(struct smr_ep *ep, struct smr_region *smr,
 		         struct smr_pend_entry *pend);
+int smr_export_ipc(struct smr_cmd *cmd, void *ptr, size_t len,
+		   enum fi_hmem_iface iface, uint64_t device);
 int smr_select_proto(void **desc, size_t iov_count, bool cma_avail,
 		     bool ipc_valid, uint32_t op, uint64_t total_len,
 		     uint64_t op_flags, uint8_t *smr_flags);
