@@ -195,6 +195,7 @@ src_libfabric_la_SOURCES =			\
 	include/ofi_iov.h			\
 	include/ofi_list.h			\
 	include/ofi_bitmask.h			\
+	include/ofi_slotmap.h			\
 	include/ofi_atomic_queue.h		\
 	include/ofi_str.h		    \
 	include/ofi_lock.h			\
