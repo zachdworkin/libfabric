@@ -258,7 +258,7 @@ struct smr_region {
 
 			size_t			total_size;
 
-			ofi_spin_t		fs_lock;
+			ofi_spin_t		inject_lock;
 		};
 		uint8_t		pad[SMR_PREFETCH_SZ];
 	};
@@ -357,29 +357,29 @@ static inline const char *smr_name(struct smr_region *smr)
 static inline struct smr_inject_buf *smr_get_inject_buf(struct smr_region *smr)
 {
 	struct smr_inject_buf *buf;
-	ofi_spin_lock(&smr->fs_lock);
+	ofi_spin_lock(&smr->inject_lock);
 	if (!smr_freestack_isempty(smr_inject_pool(smr)))
 		buf = smr_freestack_pop(smr_inject_pool(smr));
 	else
 		buf = NULL;
-	ofi_spin_unlock(&smr->fs_lock);
+	ofi_spin_unlock(&smr->inject_lock);
 	return buf;
 }
 
 static inline void smr_return_inject_buf(struct smr_region *smr,
 					 struct smr_inject_buf *buf)
 {
-	ofi_spin_lock(&smr->fs_lock);
+	ofi_spin_lock(&smr->inject_lock);
 	smr_freestack_push(smr_inject_pool(smr), buf);
-	ofi_spin_unlock(&smr->fs_lock);
+	ofi_spin_unlock(&smr->inject_lock);
 }
 
 static inline void smr_return_sar_buf_by_index(struct smr_region *smr,
 					       size_t index)
 {
-	ofi_spin_lock(&smr->fs_lock);
+	ofi_spin_lock(&smr->inject_lock);
 	smr_freestack_push_by_index(smr_sar_pool(smr), index);
-	ofi_spin_unlock(&smr->fs_lock);
+	ofi_spin_unlock(&smr->inject_lock);
 }
 
 struct smr_attr {
