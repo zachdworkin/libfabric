@@ -89,6 +89,7 @@ fabtests/multinode/fi_*
 fabtests/prov/efa/src/fi_efa*
 fabtests/prov/efa/src/fi_mr_abort
 fabtests/prov/lpp/src/lpp_regression
+fabtests/prov/shm/src/fi_shm_dead_peer
 fabtests/prov/verbs/src/fi_*
 pingpong/fi_*
 
